@@ -1,0 +1,71 @@
+name: Test kit
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows tests
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Run Windows and measurement helper tests
+        shell: pwsh
+        run: |
+          $suites = @(
+            @{ Dir = 'windows'; Pattern = 'test_*.py' }
+            @{ Dir = 'hardware'; Pattern = 'test_observe_owner_window.py' }
+            @{ Dir = 'testkit'; Pattern = 'test_fido_clock.py' }
+            @{ Dir = 'testkit'; Pattern = 'test_correlate_owner_window.py' }
+          )
+          foreach ($suite in $suites) {
+            python -B -m unittest discover -s $suite.Dir -p $suite.Pattern
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Run descriptor parser checks
+        shell: powershell
+        run: ./windows/test_descriptors.ps1
+      - name: Parse PowerShell measurement examples
+        shell: powershell
+        run: |
+          $guide = Get-Content -Raw -LiteralPath 'testkit/MEASURING.md'
+          $examples = [regex]::Matches($guide, '(?ms)^`{3}powershell[^\S\n]*\n(.*?)^`{3}')
+          if ($examples.Count -eq 0) { throw 'No PowerShell examples found' }
+          foreach ($example in $examples) {
+            $tokens = $null
+            $errors = $null
+            [void][Management.Automation.Language.Parser]::ParseInput($example.Groups[1].Value, [ref]$tokens, [ref]$errors)
+            if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+          }
+
+  fedora:
+    name: Fedora tests
+    runs-on: ubuntu-24.04
+    container: fedora:45
+    timeout-minutes: 20
+    steps:
+      - name: Install build and test dependencies
+        run: dnf -y install git-core tar gzip gcc kernel-headers python3 python3-pyusb rpm-build
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Fedora suites
+        run: |
+          set -eu
+          for suite in pilot backend transport hardware testkit; do
+            python3 -B -m unittest discover -s "$suite" -p 'test_*.py'
+          done
+      - name: Replay archived one-seat evidence
+        run: python3 -B testkit/pilot.py validation/one-seat
