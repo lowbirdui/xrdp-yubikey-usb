@@ -1,0 +1,792 @@
+diff --git a/doc/dbus-interface.xml b/doc/dbus-interface.xml
+index 3934e22dee4b46d5a393a1f79566b08ded827852..658143b577f56e15f0e9bac6186c702fb7464293 100644
+--- a/doc/dbus-interface.xml
++++ b/doc/dbus-interface.xml
+@@ -52,6 +52,15 @@
+       </para>
+     </sect2>
+ 
++    <sect2 id="gs-method-WatchUnlocked">
++      <title><literal>WatchUnlocked</literal></title>
++      <para>Returns a Unix file descriptor for the current unlocked generation.
++        A caller on the session bus may poll the descriptor for hangup or readable
++        EOF when the screen locks or the service exits. An unavailable or already
++        readable descriptor cannot confirm an unlocked session. Call again after
++        unlocking to observe a new generation.</para>
++    </sect2>
++
+     <sect2 id="gs-method-Cycle">
+       <title>
+         <literal>Cycle</literal>
+diff --git a/src/gs-listener-dbus.c b/src/gs-listener-dbus.c
+index e27b827def149bf2eaa706668e78a5806885d883..4486077aa6df785ddd446ec313781b8f2eac9efc 100644
+--- a/src/gs-listener-dbus.c
++++ b/src/gs-listener-dbus.c
+@@ -21,6 +21,8 @@
+  *
+  */
+ 
++#include <poll.h>
++#include <sys/socket.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -88,6 +90,11 @@ struct GSListenerDBusPrivate {
+     GSPrefs *prefs;
+     guint session_idle : 1;
+     guint active : 1;
++    guint reconnect;
++    guint service_owned : 1;
++    guint lock_known : 1;
++    guint locked : 1;
++    int watch[2];
+     guint throttled : 1;
+     GHashTable *inhibitors;
+     GHashTable *throttlers;
+@@ -97,6 +104,8 @@ struct GSListenerDBusPrivate {
+ #if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
+     char *session_path;
+     gboolean have_logind;
++    gboolean confirm_hint;
++    guint hint_retry;
+ #endif
+ 
+     int sleep_inhibitor;
+@@ -1267,6 +1276,9 @@ do_introspect (DBusConnection *connection,
+                            "    <method name=\"UnThrottle\">\n"
+                            "      <arg name=\"cookie\" direction=\"in\" type=\"u\"/>\n"
+                            "    </method>\n"
++                           "    <method name=\"WatchUnlocked\">\n"
++                           "      <arg name=\"watch\" direction=\"out\" type=\"h\"/>\n"
++                           "    </method>\n"
+                            "    <method name=\"GetActive\">\n"
+                            "      <arg name=\"value\" direction=\"out\" type=\"b\"/>\n"
+                            "    </method>\n"
+@@ -1309,6 +1321,121 @@ do_introspect (DBusConnection *connection,
+     return DBUS_HANDLER_RESULT_HANDLED;
+ }
+ 
++
++static void
++revoke_unlock_watch (GSListenerDBus *listener) {
++    for (guint i = 0; i < G_N_ELEMENTS (listener->priv->watch); i++) {
++        if (listener->priv->watch[i] >= 0) {
++            close (listener->priv->watch[i]);
++            listener->priv->watch[i] = -1;
++        }
++    }
++}
++
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++static gboolean
++publish_locked_hint (GSListenerDBus *listener) {
++    DBusError error = DBUS_ERROR_INIT;
++    DBusMessage *call, *reply = NULL;
++    dbus_bool_t locked = listener->priv->locked;
++    gboolean ok;
++
++    call = dbus_message_new_method_call (LOGIND_SERVICE, LOGIND_SESSION_PATH "/self",
++                                         LOGIND_SESSION_INTERFACE, "SetLockedHint");
++    if (call != NULL) {
++        dbus_message_set_auto_start (call, FALSE);
++        if (dbus_message_append_args (call, DBUS_TYPE_BOOLEAN, &locked, DBUS_TYPE_INVALID))
++            reply = dbus_connection_send_with_reply_and_block (listener->priv->system_connection, call, 1000, &error);
++        dbus_message_unref (call);
++    }
++    ok = reply != NULL && dbus_message_get_type (reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN
++         && dbus_message_has_signature (reply, "");
++    if (reply != NULL)
++        dbus_message_unref (reply);
++    if (!ok && listener->priv->hint_retry == 0)
++        g_warning ("Could not publish the screen lock to logind: %s", error.name ? error.name : "invalid reply");
++    dbus_error_free (&error);
++    return ok;
++}
++
++static gboolean
++retry_locked_hint (gpointer data) {
++    GSListenerDBus *listener = data;
++    if (listener->priv->service_owned && listener->priv->system_connection != NULL
++        && !publish_locked_hint (listener))
++        return G_SOURCE_CONTINUE;
++    listener->priv->hint_retry = 0;
++    return G_SOURCE_REMOVE;
++}
++
++static void
++sync_locked_hint (GSListenerDBus *listener) {
++    if (!listener->priv->confirm_hint || !listener->priv->service_owned || !listener->priv->system_connection)
++        return;
++
++    if (!publish_locked_hint (listener)) {
++        if (listener->priv->hint_retry == 0)
++            listener->priv->hint_retry = g_timeout_add_seconds (5, retry_locked_hint, listener);
++    } else if (listener->priv->hint_retry != 0) {
++        g_source_remove (listener->priv->hint_retry);
++        listener->priv->hint_retry = 0;
++    }
++}
++#endif
++
++void
++gs_listener_dbus_set_locked (GSListenerDBus *listener, gboolean locked) {
++    if (listener->priv->lock_known && listener->priv->locked == locked)
++        return;
++
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++    /* Starting with an inactive manager does not establish an authenticated unlock. */
++    listener->priv->confirm_hint = listener->priv->lock_known || locked;
++#endif
++    listener->priv->lock_known = TRUE;
++    listener->priv->locked = locked;
++    if (locked)
++        revoke_unlock_watch (listener);
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++    sync_locked_hint (listener);
++#endif
++}
++
++static DBusHandlerResult
++watch_unlocked (GSListenerDBus *listener, DBusConnection *connection, DBusMessage *message) {
++    DBusMessage *reply = NULL;
++    int *pair = listener->priv->watch;
++    struct pollfd observer;
++
++    if (!dbus_message_has_signature (message, "")) {
++        reply = dbus_message_new_error (message, DBUS_ERROR_INVALID_ARGS, "WatchUnlocked takes no arguments");
++    } else if (listener->priv->service_owned && listener->priv->lock_known && !listener->priv->locked
++               && dbus_connection_can_send_type (connection, DBUS_TYPE_UNIX_FD)) {
++        if (pair[0] < 0 && socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0) {
++            /* Clients share only the receiving end and cannot send data to the locker. */
++            if (shutdown (pair[0], SHUT_WR) < 0)
++                revoke_unlock_watch (listener);
++        }
++        observer = (struct pollfd) { .fd = pair[0], .events = POLLIN };
++        if (pair[0] >= 0 && poll (&observer, 1, 0) == 0) {
++            reply = dbus_message_new_method_return (message);
++            if (reply == NULL)
++                return DBUS_HANDLER_RESULT_NEED_MEMORY;
++            if (!dbus_message_append_args (reply, DBUS_TYPE_UNIX_FD, &pair[0], DBUS_TYPE_INVALID)) {
++                dbus_message_unref (reply);
++                return DBUS_HANDLER_RESULT_NEED_MEMORY;
++            }
++        }
++    }
++    if (reply == NULL)
++        reply = dbus_message_new_error (message, GS_LISTENER_DBUS_INTERFACE ".Unavailable", "Unlock watch unavailable");
++    if (reply == NULL)
++        return DBUS_HANDLER_RESULT_NEED_MEMORY;
++    gboolean sent = dbus_connection_send (connection, reply, NULL);
++    dbus_message_unref (reply);
++    return sent ? DBUS_HANDLER_RESULT_HANDLED : DBUS_HANDLER_RESULT_NEED_MEMORY;
++}
++
+ static DBusHandlerResult
+ listener_dbus_handle_session_message (DBusConnection *connection,
+                                       DBusMessage *message,
+@@ -1319,11 +1446,18 @@ listener_dbus_handle_session_message (DBusConnection *connection,
+     g_return_val_if_fail (connection != NULL, DBUS_HANDLER_RESULT_NOT_YET_HANDLED);
+     g_return_val_if_fail (message != NULL, DBUS_HANDLER_RESULT_NOT_YET_HANDLED);
+ 
++    if (dbus_message_is_method_call (message, GS_LISTENER_DBUS_SERVICE, "WatchUnlocked")
++        && dbus_message_has_path (message, GS_LISTENER_DBUS_PATH)) {
++        return watch_unlocked (listener, connection, message);
++    }
+     if (dbus_message_is_method_call (message, GS_LISTENER_DBUS_SERVICE, "Lock")) {
+         g_signal_emit (listener, signals[LOCK], 0);
+         return listener_dbus_confirm (connection, message);
+     }
+     if (dbus_message_is_method_call (message, GS_LISTENER_DBUS_SERVICE, "Quit")) {
++        /* Dismantling windows on exit is not an authenticated unlock. */
++        listener->priv->service_owned = FALSE;
++        revoke_unlock_watch (listener);
+         g_signal_emit (listener, signals[QUIT], 0);
+         return listener_dbus_confirm (connection, message);
+     }
+@@ -1665,6 +1799,9 @@ gs_listener_dbus_message_handler (DBusConnection *connection,
+     }
+ }
+ 
++static void connect_system_signals (GSListenerDBus *listener);
++static void init_session_id (GSListenerDBus *listener);
++
+ static gboolean
+ gs_listener_dbus_dbus_init (GSListenerDBus *listener) {
+     DBusError error;
+@@ -1699,6 +1836,15 @@ gs_listener_dbus_dbus_init (GSListenerDBus *listener) {
+ 
+         dbus_connection_setup_with_g_main (listener->priv->system_connection, NULL);
+         dbus_connection_set_exit_on_disconnect (listener->priv->system_connection, FALSE);
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++        listener->priv->have_logind = listener->priv->have_logind
++                                     || dbus_bus_name_has_owner (listener->priv->system_connection, LOGIND_SERVICE, NULL);
++#endif
++        connect_system_signals (listener);
++        init_session_id (listener);
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++        sync_locked_hint (listener);
++#endif
+     }
+ 
+     return TRUE;
+@@ -1707,19 +1853,12 @@ gs_listener_dbus_dbus_init (GSListenerDBus *listener) {
+ static gboolean
+ reinit_dbus (gpointer user_data) {
+     GSListenerDBus *listener = user_data;
+-    gboolean initialized;
+-    gboolean try_again;
+-
+-    initialized = gs_listener_dbus_dbus_init (listener);
+-
+-    /* if we didn't initialize then try again */
+-    /* FIXME: Should we keep trying forever?  If we fail more than
+-       once or twice then the session bus may have died.  The
+-       problem is that if it is restarted it will likely have a
+-       different bus address and we won't be able to find it */
+-    try_again = !initialized;
+-
+-    return try_again;
++    if (!gs_listener_dbus_dbus_init (listener))
++        return G_SOURCE_CONTINUE;
++    if (!listener->priv->service_owned && !gs_listener_dbus_acquire (listener, NULL))
++        return G_SOURCE_CONTINUE;
++    listener->priv->reconnect = 0;
++    return G_SOURCE_REMOVE;
+ }
+ 
+ static DBusHandlerResult
+@@ -1743,10 +1882,13 @@ listener_dbus_filter_function (DBusConnection *connection,
+         g_message ("Got disconnected from the session message bus; "
+                    "retrying to reconnect every 10 seconds");
+ 
++        listener->priv->service_owned = FALSE;
++        revoke_unlock_watch (listener);
+         dbus_connection_unref (connection);
+         listener->priv->connection = NULL;
+ 
+-        g_timeout_add_seconds (10, reinit_dbus, listener);
++        if (listener->priv->reconnect == 0)
++            listener->priv->reconnect = g_timeout_add_seconds (10, reinit_dbus, listener);
+     } else if (dbus_message_is_signal (message,
+                                        DBUS_INTERFACE_DBUS,
+                                        "NameOwnerChanged")) {
+@@ -1777,7 +1919,21 @@ listener_dbus_system_filter_function (DBusConnection *connection,
+         dbus_connection_unref (connection);
+         listener->priv->system_connection = NULL;
+ 
+-        g_timeout_add_seconds (10, reinit_dbus, listener);
++        if (listener->priv->reconnect == 0)
++            listener->priv->reconnect = g_timeout_add_seconds (10, reinit_dbus, listener);
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++    } else if (dbus_message_is_signal (message, DBUS_INTERFACE_DBUS, "NameOwnerChanged")
++               && dbus_message_has_sender (message, DBUS_SERVICE_DBUS)
++               && dbus_message_has_path (message, DBUS_PATH_DBUS)) {
++        const char *service, *old_owner, *new_owner;
++        if (dbus_message_get_args (message, NULL, DBUS_TYPE_STRING, &service,
++                                   DBUS_TYPE_STRING, &old_owner, DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID)
++            && g_str_equal (service, LOGIND_SERVICE) && *new_owner != '\0') {
++            listener->priv->have_logind = TRUE;
++            init_session_id (listener);
++            sync_locked_hint (listener);
++        }
++#endif
+     } else {
+         return listener_dbus_handle_system_message (connection, message, user_data, FALSE);
+     }
+@@ -2012,6 +2168,7 @@ gs_listener_dbus_acquire (GSListenerDBus *listener,
+ 
+     dbus_error_free (&buserror);
+ 
++    listener->priv->service_owned = acquired == DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER;
+     dbus_connection_add_filter (listener->priv->connection, listener_dbus_filter_function, listener, NULL);
+ 
+     dbus_bus_add_match (listener->priv->connection,
+@@ -2021,13 +2178,24 @@ gs_listener_dbus_acquire (GSListenerDBus *listener,
+                         ",member='NameOwnerChanged'",
+                         NULL);
+ 
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++    sync_locked_hint (listener);
++#endif
++    return (acquired != -1);
++}
++
++static void
++connect_system_signals (GSListenerDBus *listener) {
+     if (listener->priv->system_connection != NULL) {
+         dbus_connection_add_filter (listener->priv->system_connection,
+                                     listener_dbus_system_filter_function,
+                                     listener,
+                                     NULL);
+ #if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
+-        if (listener->priv->have_logind) {
++        dbus_bus_add_match (listener->priv->system_connection,
++                            "type='signal',sender='" DBUS_SERVICE_DBUS "',interface='" DBUS_INTERFACE_DBUS
++                            "',path='" DBUS_PATH_DBUS "',member='NameOwnerChanged',arg0='" LOGIND_SERVICE "'", NULL);
++        {
+             dbus_bus_add_match (listener->priv->system_connection,
+                                 "type='signal'"
+                                 ",sender='" LOGIND_SERVICE "'"
+@@ -2053,7 +2221,7 @@ gs_listener_dbus_acquire (GSListenerDBus *listener,
+                                 ",member='PropertiesChanged'",
+                                 NULL);
+ 
+-            return (acquired != -1);
++            return;
+         }
+ #endif
+ 
+@@ -2080,8 +2248,6 @@ gs_listener_dbus_acquire (GSListenerDBus *listener,
+                             NULL);
+ #endif
+     }
+-
+-    return (acquired != -1);
+ }
+ 
+ static char *
+@@ -2112,13 +2278,14 @@ query_session_id (GSListenerDBus *listener) {
+                                        DBUS_TYPE_UINT32,
+                                        &pid, DBUS_TYPE_INVALID)) {
+             gs_debug ("Couldn't add args to the dbus message");
++            dbus_message_unref (message);
+             return NULL;
+         }
+ 
+         /* FIXME: use async? */
+         DBusMessage *reply = dbus_connection_send_with_reply_and_block (listener->priv->system_connection,
+                                                                         message,
+-                                                                        -1, &error);
++                                                                        1000, &error);
+         dbus_message_unref (message);
+ 
+         if (dbus_error_is_set (&error)) {
+@@ -2150,12 +2317,13 @@ query_session_id (GSListenerDBus *listener) {
+                                        DBUS_TYPE_STRING, &property_name,
+                                        DBUS_TYPE_INVALID)) {
+             gs_debug ("Couldn't add args to the dbus message");
++            dbus_message_unref (message);
+             return NULL;
+         }
+ 
+         reply = dbus_connection_send_with_reply_and_block (listener->priv->system_connection,
+                                                            message,
+-                                                           -1, &error);
++                                                           1000, &error);
+         dbus_message_unref (message);
+         if (dbus_error_is_set (&error)) {
+             gs_debug ("%s raised:\n %s\n\n", error.name, error.message);
+@@ -2166,6 +2334,7 @@ query_session_id (GSListenerDBus *listener) {
+         if (!dbus_message_iter_init (reply, &reply_iter)
+             || dbus_message_iter_get_arg_type (&reply_iter) != DBUS_TYPE_VARIANT) {
+             gs_debug ("Couldn't iter in dbus reply");
++            dbus_message_unref (reply);
+             return NULL;
+         }
+ 
+@@ -2173,6 +2342,7 @@ query_session_id (GSListenerDBus *listener) {
+         dbus_message_iter_recurse (&reply_iter, &variant);
+         if (dbus_message_iter_get_arg_type (&variant) != DBUS_TYPE_STRING) {
+             gs_debug ("Couldn't recurse in dbus reply");
++            dbus_message_unref (reply);
+             return NULL;
+         }
+ 
+@@ -2195,7 +2365,7 @@ query_session_id (GSListenerDBus *listener) {
+     /* FIXME: use async? */
+     DBusMessage *reply = dbus_connection_send_with_reply_and_block (listener->priv->system_connection,
+                                                                     message,
+-                                                                    -1, &error);
++                                                                    1000, &error);
+     dbus_message_unref (message);
+ 
+     if (dbus_error_is_set (&error)) {
+@@ -2227,6 +2397,7 @@ init_session_id (GSListenerDBus *listener) {
+ static void
+ gs_listener_dbus_init (GSListenerDBus *listener) {
+     listener->priv = gs_listener_dbus_get_instance_private (listener);
++    listener->priv->watch[0] = listener->priv->watch[1] = -1;
+ 
+ #if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
+     /* check if logind is running */
+@@ -2234,9 +2405,8 @@ gs_listener_dbus_init (GSListenerDBus *listener) {
+ #endif
+     listener->priv->prefs = gs_prefs_new ();
+ 
+-    gs_listener_dbus_dbus_init (listener);
+-
+-    init_session_id (listener);
++    if (!gs_listener_dbus_dbus_init (listener))
++        listener->priv->reconnect = g_timeout_add_seconds (10, reinit_dbus, listener);
+ 
+     listener->priv->inhibitors = g_hash_table_new_full (g_int_hash,
+                                                         g_int_equal,
+@@ -2270,6 +2440,13 @@ gs_listener_dbus_finalize (GObject *object) {
+         g_hash_table_destroy (listener->priv->throttlers);
+     }
+ 
++    if (listener->priv->reconnect != 0)
++        g_source_remove (listener->priv->reconnect);
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++    if (listener->priv->hint_retry != 0)
++        g_source_remove (listener->priv->hint_retry);
++#endif
++    revoke_unlock_watch (listener);
+     g_free (listener->priv->session_id);
+ #if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
+     g_free (listener->priv->session_path);
+diff --git a/src/gs-listener-dbus.h b/src/gs-listener-dbus.h
+index ecafe12e347c05f0316db4260858408f64c1c836..853d195ccbded9d89a445fd1982e42afb03438c1 100644
+--- a/src/gs-listener-dbus.h
++++ b/src/gs-listener-dbus.h
+@@ -83,6 +83,8 @@ gs_listener_dbus_acquire (GSListenerDBus *listener,
+ gboolean
+ gs_listener_dbus_activate_saver (GSListenerDBus *listener,
+                                  gboolean active);
++void
++gs_listener_dbus_set_locked (GSListenerDBus *listener, gboolean locked);
+ gboolean
+ gs_listener_dbus_is_inhibited (GSListenerDBus *listener);
+ 
+diff --git a/src/gs-manager.c b/src/gs-manager.c
+index 42299aba3bcb8210d76a509cac39b4fc771078df..934d8e886ca10682cdfa04de6847e7ff38741139 100644
+--- a/src/gs-manager.c
++++ b/src/gs-manager.c
+@@ -63,6 +63,7 @@ struct GSManagerPrivate {
+     /* State */
+     guint active : 1;
+     guint lock_active : 1;
++    guint reported_locked : 1;
+ 
+     guint dialog_up : 1;
+     guint dpms_off : 1;
+@@ -83,6 +84,7 @@ struct GSManagerPrivate {
+ enum {
+     ACTIVATED,
+     DEACTIVATED,
++    LOCKED_CHANGED,
+     AUTH_REQUEST_BEGIN,
+     AUTH_REQUEST_END,
+     LAST_SIGNAL
+@@ -286,6 +288,20 @@ gs_manager_set_throttled (GSManager *manager,
+     }
+ }
+ 
++gboolean
++gs_manager_get_locked (GSManager *manager) {
++    return manager->priv->active && manager->priv->lock_active;
++}
++
++static void
++update_locked (GSManager *manager) {
++    gboolean locked = gs_manager_get_locked (manager);
++    if (manager->priv->reported_locked != locked) {
++        manager->priv->reported_locked = locked;
++        g_signal_emit (manager, signals[LOCKED_CHANGED], 0, locked);
++    }
++}
++
+ void
+ gs_manager_enable_locker (GSManager *manager,
+                           gboolean lock_active) {
+@@ -301,6 +317,7 @@ gs_manager_enable_locker (GSManager *manager,
+         gs_debug ("Setting lock active: %d", lock_active);
+         gs_window_set_lock_active (window, lock_active);
+     }
++    update_locked (manager);
+ }
+ 
+ static gboolean
+@@ -490,6 +507,9 @@ gs_manager_class_init (GSManagerClass *klass) {
+                       g_cclosure_marshal_VOID__VOID,
+                       G_TYPE_NONE,
+                       0);
++    signals[LOCKED_CHANGED] =
++        g_signal_new ("locked-changed", G_TYPE_FROM_CLASS (object_class), G_SIGNAL_RUN_LAST, 0,
++                      NULL, NULL, g_cclosure_marshal_VOID__BOOLEAN, G_TYPE_NONE, 1, G_TYPE_BOOLEAN);
+     signals[AUTH_REQUEST_BEGIN] =
+         g_signal_new ("auth-request-begin",
+                       G_TYPE_FROM_CLASS (object_class),
+@@ -1213,6 +1233,7 @@ gs_manager_activate (GSManager *manager) {
+     manager->priv->active = TRUE;
+ 
+     show_windows (manager->priv->windows);
++    update_locked (manager);
+ 
+     g_signal_emit (manager, signals[ACTIVATED], 0);
+ 
+diff --git a/src/gs-manager.h b/src/gs-manager.h
+index 43c433237217296b66d941cb6f54b65682626b78..22d02d0990b1be12ef6103f2ab2db138588a70ff 100644
+--- a/src/gs-manager.h
++++ b/src/gs-manager.h
+@@ -68,6 +68,8 @@ gboolean
+ gs_manager_activate_saver (GSManager *manager,
+                            gboolean active);
+ gboolean
++gs_manager_get_locked (GSManager *manager);
++gboolean
+ gs_manager_cycle (GSManager *manager);
+ 
+ void
+diff --git a/src/gs-monitor.c b/src/gs-monitor.c
+index b1fd57639611674e6fdf79fba58e39f7a602fe0e..854f5409182adeb74d03e2934149847b38f45329 100644
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -58,6 +58,11 @@ gs_monitor_class_init (GSMonitorClass *klass) {
+     object_class->finalize = gs_monitor_finalize;
+ }
+ 
++static void
++manager_locked_changed_cb (GSManager *manager, gboolean locked, GSMonitor *monitor) {
++    gs_listener_dbus_set_locked (monitor->priv->listener_dbus, locked);
++}
++
+ static void
+ manager_deactivated_cb (GSManager *manager, GSMonitor *monitor) {
+     gs_listener_dbus_activate_saver (monitor->priv->listener_dbus, FALSE);
+@@ -222,6 +227,9 @@ gs_monitor_init (GSMonitor *monitor) {
+     connect_listener_signals (monitor);
+ 
+     monitor->priv->manager = gs_manager_new ();
++    g_signal_connect_object (monitor->priv->manager, "locked-changed",
++                             G_CALLBACK (manager_locked_changed_cb), monitor, 0);
++    gs_listener_dbus_set_locked (monitor->priv->listener_dbus, gs_manager_get_locked (monitor->priv->manager));
+     g_signal_connect (monitor->priv->manager, "deactivated",
+                       G_CALLBACK (manager_deactivated_cb), monitor);
+ }
+@@ -238,6 +246,7 @@ gs_monitor_finalize (GObject *object) {
+     g_return_if_fail (monitor->priv != NULL);
+ 
+     disconnect_listener_signals (monitor);
++    g_signal_handlers_disconnect_by_func (monitor->priv->manager, manager_locked_changed_cb, monitor);
+     g_signal_handlers_disconnect_by_func (monitor->priv->manager, manager_deactivated_cb, monitor);
+ 
+     g_object_unref (monitor->priv->listener_dbus);
+diff --git a/src/meson.build b/src/meson.build
+index ac551097196653945e5d3d72d0aec14e39cbafa6..063c8d61b3da7474a35c060bd7c476f7f1e03185 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -236,7 +236,7 @@ if enable_wayland
+   ]
+ endif
+ 
+-executable(
++locker_program = executable(
+   'xfce4-screensaver',
+   xfce4_screensaver_sources,
+   c_args: c_args,
+@@ -261,6 +261,15 @@ executable(
+   install_dir: get_option('prefix') / get_option('bindir'),
+ )
+ 
++if host_machine.system() == 'linux' and enable_x11 and get_option('session-manager') in ['systemd', 'elogind']
++  test(
++    'X11 lock observation',
++    find_program('python3'),
++    args: files('test-lock-observation.py') + [locker_program],
++    timeout: 45,
++  )
++endif
++
+ xfce4_screensaver_preferences_sources = [
+   'gs-debug.c',
+   'gs-debug.h',
+diff --git a/src/test-lock-observation.py b/src/test-lock-observation.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d73e20c3ca14607388673fa78aabf50b8acc06fd
+--- /dev/null
++++ b/src/test-lock-observation.py
+@@ -0,0 +1,193 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Run the built locker on private session/system buses and an isolated X server."""
++
++import contextlib
++import os
++from pathlib import Path
++import select
++import shutil
++import socket
++import struct
++import subprocess
++import sys
++import tempfile
++import time
++
++try:
++    import dbus
++    import dbus.service
++    from dbus.mainloop.glib import DBusGMainLoop
++    from gi.repository import GLib
++except ImportError as error:
++    print("lock observation test requires dbus-python and PyGObject:", error)
++    sys.exit(77)
++
++LOGIN = "org.freedesktop.login1"
++SESSION = LOGIN + ".Session"
++MANAGER = LOGIN + ".Manager"
++ROOT = "/org/freedesktop/login1"
++OWN = ROOT + "/session/test"
++SAVER = "org.xfce.ScreenSaver"
++
++
++def run_logind(address, record):
++    DBusGMainLoop(set_as_default=True)
++    bus = dbus.bus.BusConnection(address)
++
++    class OwnSession(dbus.service.Object):
++        @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
++        def Get(self, interface, name):
++            assert (interface, name) == (SESSION, "Id")
++            return dbus.String("test")
++
++        @dbus.service.signal(SESSION, signature="")
++        def Unlock(self):
++            pass
++
++    class CallerSession(dbus.service.Object):
++        @dbus.service.method(SESSION, in_signature="b", out_signature="")
++        def SetLockedHint(self, locked):
++            with record.open("a", encoding="ascii") as output:
++                print(int(locked), file=output)
++
++    class Manager(dbus.service.Object):
++        @dbus.service.method(MANAGER, in_signature="u", out_signature="o")
++        def GetSessionByPID(self, pid):
++            return dbus.ObjectPath(OWN)
++
++        @dbus.service.method(MANAGER, in_signature="s", out_signature="")
++        def UnlockSession(self, session):
++            assert session == "test"
++            own.Unlock()
++
++    own = OwnSession(bus, OWN)
++    objects = (own, CallerSession(bus, ROOT + "/session/self"), Manager(bus, ROOT))
++    name = dbus.service.BusName(LOGIN, bus=bus, do_not_queue=True)
++    GLib.MainLoop().run()
++
++
++def wait_for(predicate, description):
++    deadline = time.monotonic() + 6
++    while not predicate():
++        if time.monotonic() >= deadline:
++            raise TimeoutError(description)
++        time.sleep(0.02)
++
++
++def start(stack, args, **kwargs):
++    child = subprocess.Popen(args, **kwargs)
++
++    def stop():
++        if child.poll() is None:
++            child.terminate()
++            try:
++                child.wait(timeout=2)
++            except subprocess.TimeoutExpired:
++                child.kill()
++                child.wait()
++    stack.callback(stop)
++    return child
++
++
++def start_bus(stack, path, env):
++    address = "unix:path=" + str(path)
++    start(stack, ["dbus-daemon", "--session", "--nofork", "--address=" + address], env=env)
++    wait_for(path.exists, "private D-Bus socket")
++    bus = dbus.bus.BusConnection(address)
++    stack.callback(bus.close)
++    return address, bus
++
++
++def read_display(stream):
++    if not select.select([stream], [], [], 5)[0]:
++        raise TimeoutError("Xvfb display")
++    value = stream.readline().strip()
++    if not value.isdigit():
++        raise RuntimeError("Xvfb did not provide a display")
++    return ":" + value
++
++
++def unavailable(saver):
++    try:
++        fd = saver.WatchUnlocked()
++    except dbus.DBusException as error:
++        assert error.get_dbus_name() == SAVER + ".Unavailable", error
++    else:
++        os.close(fd.take())
++        raise AssertionError("an invalidated watch was still available")
++
++
++def observe(binary):
++    if not __debug__:
++        raise RuntimeError("lock observation checks require active Python assertions")
++    if any(shutil.which(name) is None for name in ("Xvfb", "dbus-daemon", "xfconf-query")):
++        print("lock observation test requires Xvfb, dbus-daemon and xfconf-query")
++        return 77
++    with tempfile.TemporaryDirectory(prefix="xfce-lock-") as work, contextlib.ExitStack() as stack:
++        root = Path(work)
++        read_fd, write_fd = os.pipe()
++        with os.fdopen(read_fd) as reader:
++            try:
++                start(stack, ["Xvfb", "-displayfd", str(write_fd), "-nolisten", "tcp",
++                              "-screen", "0", "800x600x24", "-noreset"], pass_fds=(write_fd,))
++            finally:
++                os.close(write_fd)
++            display = read_display(reader)
++        run = root / "run"
++        run.mkdir(mode=0o700)
++        system_path, session_path = root / "system", root / "session"
++        env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(system_path),
++                   DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(session_path), DISPLAY=display,
++                   GDK_BACKEND="x11", HOME=work, XDG_RUNTIME_DIR=str(run),
++                   XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
++                   XDG_DATA_HOME=str(root / "data"), XAUTHORITY=str(root / "xauth"))
++        _, bus = start_bus(stack, session_path, env)
++        system_addr, system = start_bus(stack, system_path, env)
++        record = root / "hints"
++        record.touch()
++        start(stack, [sys.executable, __file__, "--logind", system_addr, str(record)], env=env)
++        wait_for(lambda: system.name_has_owner(LOGIN), "private logind")
++        subprocess.run(["xfconf-query", "-c", "xfce4-screensaver", "-p",
++                        "/lock/saver-activation/enabled", "-n", "-t", "bool", "-s", "false"],
++                       env=env, check=True, timeout=5)
++        locker = start(stack, [binary], env=env)
++        wait_for(lambda: bus.name_has_owner(SAVER), "screensaver service")
++        saver = dbus.Interface(bus.get_object(SAVER, "/org/xfce/ScreenSaver", introspect=False), SAVER)
++        manager = dbus.Interface(system.get_object(LOGIN, ROOT, introspect=False), MANAGER)
++
++        def watch():
++            sock = stack.enter_context(socket.socket(fileno=saver.WatchUnlocked().take()))
++            pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
++            assert (pid, uid) == (locker.pid, os.getuid())
++            assert not select.select([sock], [], [], 0)[0]
++            return sock
++
++        first = watch()
++        second = watch()
++        assert record.read_text() == ""
++        saver.SetActive(dbus.Boolean(True))
++        assert saver.GetActive() and not select.select([first, second], [], [], 0)[0]
++        saver.Lock()
++        for old in (first, second):
++            assert select.select([old], [], [], 2)[0] and old.recv(1) == b""
++        unavailable(saver)
++        assert record.read_text().splitlines() == ["1"]
++        manager.UnlockSession("test")
++        wait_for(lambda: record.read_text().splitlines() == ["1", "0"], "observed unlock")
++        fresh = watch()
++        assert first.recv(1) == b""
++        fresh.shutdown(socket.SHUT_RD)
++        unavailable(saver)
++        saver.Lock()
++        wait_for(lambda: record.read_text().splitlines() == ["1", "0", "1"], "second lock")
++        saver.Quit()
++        assert locker.wait(timeout=5) == 0
++        assert record.read_text().splitlines() == ["1", "0", "1"]
++    return 0
++
++
++if __name__ == "__main__":
++    if len(sys.argv) == 4 and sys.argv[1] == "--logind":
++        run_logind(sys.argv[2], Path(sys.argv[3]))
++    else:
++        sys.exit(observe(sys.argv[1]))

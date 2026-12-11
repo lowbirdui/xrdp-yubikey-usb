@@ -1,0 +1,49 @@
+diff --git a/src/gs-listener-dbus.c b/src/gs-listener-dbus.c
+index 8477adec79acc85f6342e3d041af4b6604328325..e27b827def149bf2eaa706668e78a5806885d883 100644
+--- a/src/gs-listener-dbus.c
++++ b/src/gs-listener-dbus.c
+@@ -79,6 +79,9 @@ gs_listener_dbus_message_handler (DBusConnection *connection,
+ #define TYPE_MISMATCH_ERROR GS_LISTENER_DBUS_INTERFACE ".TypeMismatch"
+ 
+ struct GSListenerDBusPrivate {
++#ifdef WITH_CONSOLE_KIT
++    guint32 ck_throttle_cookie;
++#endif
+     DBusConnection *connection;
+     DBusConnection *system_connection;
+ 
+@@ -1463,8 +1466,10 @@ listener_dbus_handle_system_message (DBusConnection *connection,
+     g_return_val_if_fail (connection != NULL, DBUS_HANDLER_RESULT_NOT_YET_HANDLED);
+     g_return_val_if_fail (message != NULL, DBUS_HANDLER_RESULT_NOT_YET_HANDLED);
+ 
+-#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND) || defined(WITH_CONSOLE_KIT)
+     GSListenerDBus *listener = GS_LISTENER_DBUS (user_data);
++#endif
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
+     if (listener->priv->have_logind) {
+         if (dbus_message_is_signal (message, LOGIND_SESSION_INTERFACE, "Unlock")) {
+             if (_listener_dbus_message_path_is_our_session (listener, message)) {
+@@ -2199,14 +2204,14 @@ query_session_id (GSListenerDBus *listener) {
+         return NULL;
+     }
+ 
+-    DBusMessageIter reply_iter;
+-    char *ssid;
+-    dbus_message_iter_init (reply, &reply_iter);
+-    dbus_message_iter_get_basic (&reply_iter, &ssid);
+-
+-    dbus_message_unref (reply);
+-
+-    return g_strdup (ssid);
++    const char *path = NULL;
++    char *result = NULL;
++    if (reply != NULL) {
++        if (dbus_message_get_args (reply, NULL, DBUS_TYPE_OBJECT_PATH, &path, DBUS_TYPE_INVALID))
++            result = g_strdup (path);
++        dbus_message_unref (reply);
++    }
++    return result;
+ #else
+     return NULL;
+ #endif

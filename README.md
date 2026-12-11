@@ -32,3 +32,5 @@ Original code is available under [Apache-2.0](LICENSE).
 [NOTICE](NOTICE) identifies third-party code and the upstream patch licenses.
 The Fedora packaging retains the source inputs of the measured pilot.
 The project is independent of Yubico, Microsoft, Fedora, Xfce and xrdp.
+
+See [upstream contributions](contributions/README.md) for the independent FreeRDP fixes and the rebased Xfce changes.
