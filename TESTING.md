@@ -40,3 +40,5 @@ inter-account checks and the separate full-acceptance runner.
 For the Linux functional probe install PyUSB and the fido2-token utility.
 Use the Windows and Fedora tools' --help output for arguments.
 The historic internal raw captures are excluded from this public dataset.
+
+For a new timed run, follow [the Windows and Fedora measurement procedure](testkit/MEASURING.md).
