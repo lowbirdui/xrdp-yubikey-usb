@@ -1,0 +1,24 @@
+[Unit]
+Description=Selected personal account for the xrdp USB pilot
+After=systemd-logind.service systemd-udevd.service xrdp.service xrdp-sesman.service
+Wants=systemd-logind.service systemd-udevd.service
+ConditionFileNotEmpty=/etc/yubirdp-pilot/account
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecCondition=/usr/bin/python3 -ISB /usr/libexec/yubirdp-pilot/launch.py check-account
+ExecStartPre=/usr/sbin/modprobe vhci_hcd
+ExecStart=/usr/bin/python3 -ISB /usr/libexec/yubirdp-pilot/launch.py broker --product 0407
+Restart=always
+RestartSec=3s
+RestartSteps=4
+RestartMaxDelaySec=30s
+KillMode=mixed
+# The input guard retains its grab until the kernel reports device removal.
+SendSIGKILL=no
+TimeoutStopSec=45s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

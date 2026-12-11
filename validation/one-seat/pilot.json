@@ -1,0 +1,26 @@
+{
+  "run": "1de76849-a68f-40be-b727-6e8eae5e7e7a",
+  "commit": "75d406d933d94349265952a876d177d5e2bea20e",
+  "package": {
+    "nevra": "yubirdp-pilot-0:0.1.0-6.4.1.fc45.noarch",
+    "sha256": "c6d96ae8fcb82b99b4c1318b101d73b068f3b3486de69c4b7a7f1b19f9206be4"
+  },
+  "systems": {
+    "windows": "Windows 11 25H2 26200.9974",
+    "mstsc": "10.0.26100.9949",
+    "kernel": "7.3.8-300.fc45.x86_64",
+    "fedora": "Fedora 45",
+    "key_model": "YubiKey 5 series USB 1050:0407",
+    "xrdp": "1:0.10.6.1-3.5.yubirdp.fc45",
+    "firmware": "5.7.4"
+  },
+  "schema": 1,
+  "records": {
+    "windows-before": "d177f331c0a02ddadc843a8f76cbe9d0b19baeef72869faab339dd39f403b6f8",
+    "windows-during": "2a8e70220a5a7c1678d2fcd704d206ed4482d0585fa7092466269685a2b13b89",
+    "windows-after": "e4ce3ecc3db047b37517f00ec245ac8c3abeedd3992b5322965e07a819b97111",
+    "channels": "9b30c85769946e2dfbe59db226f4129563966ffa09f9f5a204766d7350229107",
+    "fedora-attached": "33065c0e08bbf615e98fa7105fe5220352d4b4ec72544b0157e6385e1b51b5e6",
+    "disconnect": "0425daf73deb5df62de0df9650e94ba2538055c376a702e5a765bdc6c43b26ed"
+  }
+}

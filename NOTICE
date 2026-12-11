@@ -1,0 +1,15 @@
+xrdp-yubikey-usb
+
+Original project code and documentation are available under the Apache License,
+Version 2.0. The LicenseRef-Project identifier in the archived 0.1.0-6.4.1
+pilot RPM denotes the project-owned portions, now licensed under Apache-2.0.
+
+backend/ts_urb.py adapts code by Cong Zhang from congzhangzh/FreeRDP at
+b156e51b6e6528a23bb622ca8ae46b75b3924f7e. The copyright and modification
+notice in that file and backend/LICENSE apply.
+
+Patches to upstream files retain the licenses and notices of those files.
+The xrdp patches are based on neutrinolabs/xrdp v0.10.6.1 (80c52879fead).
+The Xfce changes are based on xfce4-screensaver 4.20.2 (688218e95af7).
+Redistributed Fedora packages and corresponding sources retain their respective
+license texts, copyright notices and package license declarations.

@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+/build/
+*.rpm
+*.rdp
+*.pcap*
+/private/
+/_local/

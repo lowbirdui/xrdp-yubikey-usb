@@ -1,0 +1,235 @@
+From e028e495504f27a615ce1a220ab33a201878662d Mon Sep 17 00:00:00 2001
+From: lowbirdui <280914775+lowbirdui@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 23:10:20 +0100
+Subject: [PATCH] Exercise lock descriptors and logind hints on private X11 and
+ D-Bus
+
+---
+ src/meson.build              |  11 +-
+ src/test-lock-observation.py | 188 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 198 insertions(+), 1 deletion(-)
+ create mode 100644 src/test-lock-observation.py
+
+diff --git a/src/meson.build b/src/meson.build
+index ac55109..063c8d6 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -236,7 +236,7 @@ if enable_wayland
+   ]
+ endif
+ 
+-executable(
++locker_program = executable(
+   'xfce4-screensaver',
+   xfce4_screensaver_sources,
+   c_args: c_args,
+@@ -261,6 +261,15 @@ executable(
+   install_dir: get_option('prefix') / get_option('bindir'),
+ )
+ 
++if host_machine.system() == 'linux' and enable_x11 and get_option('session-manager') in ['systemd', 'elogind']
++  test(
++    'X11 lock observation',
++    find_program('python3'),
++    args: files('test-lock-observation.py') + [locker_program],
++    timeout: 45,
++  )
++endif
++
+ xfce4_screensaver_preferences_sources = [
+   'gs-debug.c',
+   'gs-debug.h',
+diff --git a/src/test-lock-observation.py b/src/test-lock-observation.py
+new file mode 100644
+index 0000000..4695680
+--- /dev/null
++++ b/src/test-lock-observation.py
+@@ -0,0 +1,188 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Run the built locker on private session/system buses and an isolated X server."""
++
++import contextlib
++import os
++from pathlib import Path
++import select
++import shutil
++import socket
++import struct
++import subprocess
++import sys
++import tempfile
++import time
++
++try:
++    import dbus
++    import dbus.service
++    from dbus.mainloop.glib import DBusGMainLoop
++    from gi.repository import GLib
++except ImportError as error:
++    print("lock observation test requires dbus-python and PyGObject:", error)
++    sys.exit(77)
++
++LOGIN = "org.freedesktop.login1"
++SESSION = LOGIN + ".Session"
++MANAGER = LOGIN + ".Manager"
++ROOT = "/org/freedesktop/login1"
++OWN = ROOT + "/session/test"
++SAVER = "org.xfce.ScreenSaver"
++
++
++def run_logind(address, record):
++    DBusGMainLoop(set_as_default=True)
++    bus = dbus.bus.BusConnection(address)
++
++    class OwnSession(dbus.service.Object):
++        @dbus.service.signal(SESSION, signature="")
++        def Unlock(self):
++            pass
++
++    class CallerSession(dbus.service.Object):
++        @dbus.service.method(SESSION, in_signature="b", out_signature="")
++        def SetLockedHint(self, locked):
++            with record.open("a", encoding="ascii") as output:
++                print(int(locked), file=output)
++
++    class Manager(dbus.service.Object):
++        @dbus.service.method(MANAGER, in_signature="u", out_signature="o")
++        def GetSessionByPID(self, pid):
++            return dbus.ObjectPath(OWN)
++
++        @dbus.service.method(MANAGER, in_signature="s", out_signature="")
++        def UnlockSession(self, session):
++            assert session == "test"
++            own.Unlock()
++
++    own = OwnSession(bus, OWN)
++    objects = (own, CallerSession(bus, ROOT + "/session/self"), Manager(bus, ROOT))
++    name = dbus.service.BusName(LOGIN, bus=bus, do_not_queue=True)
++    GLib.MainLoop().run()
++
++
++def wait_for(predicate, description):
++    deadline = time.monotonic() + 6
++    while not predicate():
++        if time.monotonic() >= deadline:
++            raise TimeoutError(description)
++        time.sleep(0.02)
++
++
++def start(stack, args, **kwargs):
++    child = subprocess.Popen(args, **kwargs)
++
++    def stop():
++        if child.poll() is None:
++            child.terminate()
++            try:
++                child.wait(timeout=2)
++            except subprocess.TimeoutExpired:
++                child.kill()
++                child.wait()
++    stack.callback(stop)
++    return child
++
++
++def start_bus(stack, path, env):
++    address = "unix:path=" + str(path)
++    start(stack, ["dbus-daemon", "--session", "--nofork", "--address=" + address], env=env)
++    wait_for(path.exists, "private D-Bus socket")
++    bus = dbus.bus.BusConnection(address)
++    stack.callback(bus.close)
++    return address, bus
++
++
++def read_display(stream):
++    if not select.select([stream], [], [], 5)[0]:
++        raise TimeoutError("Xvfb display")
++    value = stream.readline().strip()
++    if not value.isdigit():
++        raise RuntimeError("Xvfb did not provide a display")
++    return ":" + value
++
++
++def unavailable(saver):
++    try:
++        fd = saver.WatchUnlocked()
++    except dbus.DBusException as error:
++        assert error.get_dbus_name() == SAVER + ".Unavailable", error
++    else:
++        os.close(fd.take())
++        raise AssertionError("an invalidated watch was still available")
++
++
++def observe(binary):
++    if not __debug__:
++        raise RuntimeError("lock observation checks require active Python assertions")
++    if any(shutil.which(name) is None for name in ("Xvfb", "dbus-daemon", "xfconf-query")):
++        print("lock observation test requires Xvfb, dbus-daemon and xfconf-query")
++        return 77
++    with tempfile.TemporaryDirectory(prefix="xfce-lock-") as work, contextlib.ExitStack() as stack:
++        root = Path(work)
++        read_fd, write_fd = os.pipe()
++        with os.fdopen(read_fd) as reader:
++            try:
++                start(stack, ["Xvfb", "-displayfd", str(write_fd), "-nolisten", "tcp",
++                              "-screen", "0", "800x600x24", "-noreset"], pass_fds=(write_fd,))
++            finally:
++                os.close(write_fd)
++            display = read_display(reader)
++        run = root / "run"
++        run.mkdir(mode=0o700)
++        system_path, session_path = root / "system", root / "session"
++        env = dict(os.environ, DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(system_path),
++                   DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(session_path), DISPLAY=display,
++                   GDK_BACKEND="x11", HOME=work, XDG_RUNTIME_DIR=str(run),
++                   XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
++                   XDG_DATA_HOME=str(root / "data"), XAUTHORITY=str(root / "xauth"))
++        _, bus = start_bus(stack, session_path, env)
++        system_addr, system = start_bus(stack, system_path, env)
++        record = root / "hints"
++        record.touch()
++        start(stack, [sys.executable, __file__, "--logind", system_addr, str(record)], env=env)
++        wait_for(lambda: system.name_has_owner(LOGIN), "private logind")
++        subprocess.run(["xfconf-query", "-c", "xfce4-screensaver", "-p",
++                        "/lock/saver-activation/enabled", "-n", "-t", "bool", "-s", "false"],
++                       env=env, check=True, timeout=5)
++        locker = start(stack, [binary], env=env)
++        wait_for(lambda: bus.name_has_owner(SAVER), "screensaver service")
++        saver = dbus.Interface(bus.get_object(SAVER, "/org/xfce/ScreenSaver", introspect=False), SAVER)
++        manager = dbus.Interface(system.get_object(LOGIN, ROOT, introspect=False), MANAGER)
++
++        def watch():
++            sock = stack.enter_context(socket.socket(fileno=saver.WatchUnlocked().take()))
++            pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
++            assert (pid, uid) == (locker.pid, os.getuid())
++            assert not select.select([sock], [], [], 0)[0]
++            return sock
++
++        first = watch()
++        second = watch()
++        assert record.read_text() == ""
++        saver.SetActive(dbus.Boolean(True))
++        assert saver.GetActive() and not select.select([first, second], [], [], 0)[0]
++        saver.Lock()
++        for old in (first, second):
++            assert select.select([old], [], [], 2)[0] and old.recv(1) == b""
++        unavailable(saver)
++        assert record.read_text().splitlines() == ["1"]
++        manager.UnlockSession("test")
++        wait_for(lambda: record.read_text().splitlines() == ["1", "0"], "observed unlock")
++        fresh = watch()
++        assert first.recv(1) == b""
++        fresh.shutdown(socket.SHUT_RD)
++        unavailable(saver)
++        saver.Lock()
++        wait_for(lambda: record.read_text().splitlines() == ["1", "0", "1"], "second lock")
++        saver.Quit()
++        assert locker.wait(timeout=5) == 0
++        assert record.read_text().splitlines() == ["1", "0", "1"]
++    return 0
++
++
++if __name__ == "__main__":
++    if len(sys.argv) == 4 and sys.argv[1] == "--logind":
++        run_logind(sys.argv[2], Path(sys.argv[3]))
++    else:
++        sys.exit(observe(sys.argv[1]))

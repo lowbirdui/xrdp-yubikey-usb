@@ -1,0 +1,5 @@
+0001-Copy-the-session-object-path-before-releasing-the-D-.patch
+0002-Expose-an-expiring-read-only-descriptor-for-the-curr.patch
+0003-Report-confirmed-screen-lock-transitions-to-the-proc.patch
+0004-Keep-shutdown-distinct-from-unlock-and-subscribe-acr.patch
+0005-Exercise-lock-descriptors-and-logind-hints-on-privat.patch

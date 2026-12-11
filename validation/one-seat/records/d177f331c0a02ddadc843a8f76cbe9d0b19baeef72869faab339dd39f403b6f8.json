@@ -1,0 +1,29 @@
+{
+  "run": "1de76849-a68f-40be-b727-6e8eae5e7e7a",
+  "commit": "75d406d933d94349265952a876d177d5e2bea20e",
+  "package": {
+    "nevra": "yubirdp-pilot-0:0.1.0-6.4.1.fc45.noarch",
+    "sha256": "c6d96ae8fcb82b99b4c1318b101d73b068f3b3486de69c4b7a7f1b19f9206be4"
+  },
+  "id": "windows-before",
+  "at": "2026-12-11T00:02:56.783068Z",
+  "status": "MEASURED",
+  "facts": {
+    "vid_pid": "1050:0407",
+    "interfaces": {
+      "00:03:01:01": {
+        "operation": "HID-feature-read",
+        "result": "USABLE"
+      },
+      "01:03:00:00": {
+        "operation": "CTAP-getInfo",
+        "result": "USABLE"
+      },
+      "02:0b:00:00": {
+        "operation": "PIV-getVersion",
+        "result": "USABLE"
+      }
+    },
+    "bNumInterfaces": 3
+  }
+}

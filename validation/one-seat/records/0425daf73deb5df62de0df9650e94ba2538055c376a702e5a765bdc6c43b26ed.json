@@ -1,0 +1,20 @@
+{
+  "run": "1de76849-a68f-40be-b727-6e8eae5e7e7a",
+  "commit": "75d406d933d94349265952a876d177d5e2bea20e",
+  "package": {
+    "nevra": "yubirdp-pilot-0:0.1.0-6.4.1.fc45.noarch",
+    "sha256": "c6d96ae8fcb82b99b4c1318b101d73b068f3b3486de69c4b7a7f1b19f9206be4"
+  },
+  "id": "disconnect",
+  "at": "2026-12-11T00:06:39.148594Z",
+  "status": "MEASURED",
+  "facts": {
+    "connection": "C1",
+    "generation": 1,
+    "open_device_channels": 0,
+    "orphan_bindings": 0,
+    "still_usable_old_handles": 0,
+    "pending_transfers": 0,
+    "test_keys_attached": 0
+  }
+}

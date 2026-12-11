@@ -1,0 +1,65 @@
+From 1bf069ddb74e88f5ebc858a15dd7c6c57156d938 Mon Sep 17 00:00:00 2001
+From: USB Pilot <usb-pilot@localhost.invalid>
+Date: Thu, 10 Dec 2026 23:05:22 +0100
+Subject: [PATCH] Keep shutdown distinct from unlock and subscribe across
+ logind startup
+
+---
+ src/gs-listener-dbus.c | 10 +++++++++-
+ src/gs-monitor.c       |  1 +
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/gs-listener-dbus.c b/src/gs-listener-dbus.c
+index 60a1453..0807d09 100644
+--- a/src/gs-listener-dbus.c
++++ b/src/gs-listener-dbus.c
+@@ -1457,6 +1457,9 @@ listener_dbus_handle_session_message (DBusConnection *connection,
+         return listener_dbus_confirm (connection, message);
+     }
+     if (dbus_message_is_method_call (message, GS_LISTENER_DBUS_SERVICE, "Quit")) {
++        /* Dismantling windows on exit is not an authenticated unlock. */
++        listener->priv->service_owned = FALSE;
++        revoke_unlock_watch (listener);
+         g_signal_emit (listener, signals[QUIT], 0);
+         return listener_dbus_confirm (connection, message);
+     }
+@@ -1850,6 +1853,10 @@ gs_listener_dbus_dbus_init (GSListenerDBus *listener) {
+ 
+         dbus_connection_setup_with_g_main (listener->priv->system_connection, NULL);
+         dbus_connection_set_exit_on_disconnect (listener->priv->system_connection, FALSE);
++#if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
++        listener->priv->have_logind = listener->priv->have_logind
++                                     || dbus_bus_name_has_owner (listener->priv->system_connection, LOGIND_SERVICE, NULL);
++#endif
+         connect_system_signals (listener);
+         init_session_id (listener);
+ #if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
+@@ -1939,6 +1946,7 @@ listener_dbus_system_filter_function (DBusConnection *connection,
+         if (dbus_message_get_args (message, NULL, DBUS_TYPE_STRING, &service,
+                                    DBUS_TYPE_STRING, &old_owner, DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID)
+             && g_str_equal (service, LOGIND_SERVICE) && *new_owner != '\0') {
++            listener->priv->have_logind = TRUE;
+             init_session_id (listener);
+             sync_locked_hint (listener);
+         }
+@@ -2194,7 +2202,7 @@ connect_system_signals (GSListenerDBus *listener) {
+         dbus_bus_add_match (listener->priv->system_connection,
+                             "type='signal',sender='" DBUS_SERVICE_DBUS "',interface='" DBUS_INTERFACE_DBUS
+                             "',path='" DBUS_PATH_DBUS "',member='NameOwnerChanged',arg0='" LOGIND_SERVICE "'", NULL);
+-        if (listener->priv->have_logind) {
++        {
+             dbus_bus_add_match (listener->priv->system_connection,
+                                 "type='signal'"
+                                 ",sender='" LOGIND_SERVICE "'"
+diff --git a/src/gs-monitor.c b/src/gs-monitor.c
+index c5e61f6..e0496c7 100644
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -235,6 +235,7 @@ gs_monitor_finalize (GObject *object) {
+     g_return_if_fail (monitor->priv != NULL);
+ 
+     disconnect_listener_signals (monitor);
++    g_signal_handlers_disconnect_by_func (monitor->priv->manager, manager_locked_changed_cb, monitor);
+     g_signal_handlers_disconnect_by_func (monitor->priv->manager, manager_deactivated_cb, monitor);
+ 
+     g_object_unref (monitor->priv->listener_dbus);

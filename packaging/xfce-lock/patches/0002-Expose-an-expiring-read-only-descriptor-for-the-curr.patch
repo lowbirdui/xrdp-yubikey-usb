@@ -1,0 +1,296 @@
+From bc5e018718c55446ede008389d609bcae7f2b998 Mon Sep 17 00:00:00 2001
+From: USB Pilot <usb-pilot@localhost.invalid>
+Date: Thu, 10 Dec 2026 23:00:09 +0100
+Subject: [PATCH 2/2] Expose an expiring read-only descriptor for the current
+ unlocked generation
+
+---
+ doc/dbus-interface.xml |  9 +++++
+ src/gs-listener-dbus.c | 75 ++++++++++++++++++++++++++++++++++++++++++
+ src/gs-listener-dbus.h |  2 ++
+ src/gs-manager.c       | 21 ++++++++++++
+ src/gs-manager.h       |  2 ++
+ src/gs-monitor.c       |  8 +++++
+ 6 files changed, 117 insertions(+)
+
+diff --git a/doc/dbus-interface.xml b/doc/dbus-interface.xml
+index 3934e22..658143b 100644
+--- a/doc/dbus-interface.xml
++++ b/doc/dbus-interface.xml
+@@ -52,6 +52,15 @@
+       </para>
+     </sect2>
+ 
++    <sect2 id="gs-method-WatchUnlocked">
++      <title><literal>WatchUnlocked</literal></title>
++      <para>Returns a Unix file descriptor for the current unlocked generation.
++        A caller on the session bus may poll the descriptor for hangup or readable
++        EOF when the screen locks or the service exits. An unavailable or already
++        readable descriptor cannot confirm an unlocked session. Call again after
++        unlocking to observe a new generation.</para>
++    </sect2>
++
+     <sect2 id="gs-method-Cycle">
+       <title>
+         <literal>Cycle</literal>
+diff --git a/src/gs-listener-dbus.c b/src/gs-listener-dbus.c
+index 3617ec3..61007a9 100644
+--- a/src/gs-listener-dbus.c
++++ b/src/gs-listener-dbus.c
+@@ -21,6 +21,8 @@
+  *
+  */
+ 
++#include <poll.h>
++#include <sys/socket.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -85,6 +87,10 @@ struct GSListenerDBusPrivate {
+     GSPrefs *prefs;
+     guint session_idle : 1;
+     guint active : 1;
++    guint service_owned : 1;
++    guint lock_known : 1;
++    guint locked : 1;
++    int watch[2];
+     guint throttled : 1;
+     GHashTable *inhibitors;
+     GHashTable *throttlers;
+@@ -1260,6 +1266,9 @@ do_introspect (DBusConnection *connection,
+                            "    <method name=\"UnThrottle\">\n"
+                            "      <arg name=\"cookie\" direction=\"in\" type=\"u\"/>\n"
+                            "    </method>\n"
++                           "    <method name=\"WatchUnlocked\">\n"
++                           "      <arg name=\"watch\" direction=\"out\" type=\"h\"/>\n"
++                           "    </method>\n"
+                            "    <method name=\"GetActive\">\n"
+                            "      <arg name=\"value\" direction=\"out\" type=\"b\"/>\n"
+                            "    </method>\n"
+@@ -1303,6 +1312,63 @@ do_introspect (DBusConnection *connection,
+     return DBUS_HANDLER_RESULT_HANDLED;
+ }
+ 
++
++static void
++revoke_unlock_watch (GSListenerDBus *listener) {
++    for (guint i = 0; i < G_N_ELEMENTS (listener->priv->watch); i++) {
++        if (listener->priv->watch[i] >= 0) {
++            close (listener->priv->watch[i]);
++            listener->priv->watch[i] = -1;
++        }
++    }
++}
++
++void
++gs_listener_dbus_set_locked (GSListenerDBus *listener, gboolean locked) {
++    if (listener->priv->lock_known && listener->priv->locked == locked)
++        return;
++
++    listener->priv->lock_known = TRUE;
++    listener->priv->locked = locked;
++    if (locked)
++        revoke_unlock_watch (listener);
++}
++
++static DBusHandlerResult
++watch_unlocked (GSListenerDBus *listener, DBusConnection *connection, DBusMessage *message) {
++    DBusMessage *reply = NULL;
++    int *pair = listener->priv->watch;
++    struct pollfd observer;
++
++    if (!dbus_message_has_signature (message, "")) {
++        reply = dbus_message_new_error (message, DBUS_ERROR_INVALID_ARGS, "WatchUnlocked takes no arguments");
++    } else if (listener->priv->service_owned && listener->priv->lock_known && !listener->priv->locked
++               && dbus_connection_can_send_type (connection, DBUS_TYPE_UNIX_FD)) {
++        if (pair[0] < 0 && socketpair (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0) {
++            /* Clients share only the receiving end and cannot send data to the locker. */
++            if (shutdown (pair[0], SHUT_WR) < 0)
++                revoke_unlock_watch (listener);
++        }
++        observer = (struct pollfd) { .fd = pair[0], .events = POLLIN };
++        if (pair[0] >= 0 && poll (&observer, 1, 0) == 0) {
++            reply = dbus_message_new_method_return (message);
++            if (reply == NULL)
++                return DBUS_HANDLER_RESULT_NEED_MEMORY;
++            if (!dbus_message_append_args (reply, DBUS_TYPE_UNIX_FD, &pair[0], DBUS_TYPE_INVALID)) {
++                dbus_message_unref (reply);
++                return DBUS_HANDLER_RESULT_NEED_MEMORY;
++            }
++        }
++    }
++    if (reply == NULL)
++        reply = dbus_message_new_error (message, GS_LISTENER_DBUS_INTERFACE ".Unavailable", "Unlock watch unavailable");
++    if (reply == NULL)
++        return DBUS_HANDLER_RESULT_NEED_MEMORY;
++    gboolean sent = dbus_connection_send (connection, reply, NULL);
++    dbus_message_unref (reply);
++    return sent ? DBUS_HANDLER_RESULT_HANDLED : DBUS_HANDLER_RESULT_NEED_MEMORY;
++}
++
+ static DBusHandlerResult
+ listener_dbus_handle_session_message (DBusConnection *connection,
+                                       DBusMessage *message,
+@@ -1321,6 +1387,10 @@ listener_dbus_handle_session_message (DBusConnection *connection,
+     g_return_val_if_fail (connection != NULL, DBUS_HANDLER_RESULT_NOT_YET_HANDLED);
+     g_return_val_if_fail (message != NULL, DBUS_HANDLER_RESULT_NOT_YET_HANDLED);
+ 
++    if (dbus_message_is_method_call (message, GS_LISTENER_DBUS_SERVICE, "WatchUnlocked")
++        && dbus_message_has_path (message, GS_LISTENER_DBUS_PATH)) {
++        return watch_unlocked (listener, connection, message);
++    }
+     if (dbus_message_is_method_call (message, GS_LISTENER_DBUS_SERVICE, "Lock")) {
+         g_signal_emit (listener, signals[LOCK], 0);
+         return listener_dbus_confirm (connection, message);
+@@ -1760,6 +1830,8 @@ listener_dbus_filter_function (DBusConnection *connection,
+         g_message ("Got disconnected from the session message bus; "
+                    "retrying to reconnect every 10 seconds");
+ 
++        listener->priv->service_owned = FALSE;
++        revoke_unlock_watch (listener);
+         dbus_connection_unref (connection);
+         listener->priv->connection = NULL;
+ 
+@@ -2019,6 +2091,7 @@ gs_listener_dbus_acquire (GSListenerDBus *listener,
+ 
+     dbus_error_free (&buserror);
+ 
++    listener->priv->service_owned = acquired == DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER;
+     dbus_connection_add_filter (listener->priv->connection, listener_dbus_filter_function, listener, NULL);
+ 
+     dbus_bus_add_match (listener->priv->connection,
+@@ -2192,6 +2265,7 @@ init_session_id (GSListenerDBus *listener) {
+ static void
+ gs_listener_dbus_init (GSListenerDBus *listener) {
+     listener->priv = gs_listener_dbus_get_instance_private (listener);
++    listener->priv->watch[0] = listener->priv->watch[1] = -1;
+ 
+ #if defined(WITH_SYSTEMD) || defined(WITH_ELOGIND)
+     /* check if logind is running */
+@@ -2235,6 +2309,7 @@ gs_listener_dbus_finalize (GObject *object) {
+         g_hash_table_destroy (listener->priv->throttlers);
+     }
+ 
++    revoke_unlock_watch (listener);
+     g_free (listener->priv->session_id);
+     remove_sleep_inhibit (listener);
+     g_object_unref (listener->priv->prefs);
+diff --git a/src/gs-listener-dbus.h b/src/gs-listener-dbus.h
+index d4e2922..2beb166 100644
+--- a/src/gs-listener-dbus.h
++++ b/src/gs-listener-dbus.h
+@@ -82,6 +82,8 @@ gs_listener_dbus_acquire (GSListenerDBus *listener,
+ gboolean
+ gs_listener_dbus_activate_saver (GSListenerDBus *listener,
+                                  gboolean active);
++void
++gs_listener_dbus_set_locked (GSListenerDBus *listener, gboolean locked);
+ gboolean
+ gs_listener_dbus_is_inhibited (GSListenerDBus *listener);
+ 
+diff --git a/src/gs-manager.c b/src/gs-manager.c
+index a2e16fb..3eca2ad 100644
+--- a/src/gs-manager.c
++++ b/src/gs-manager.c
+@@ -60,6 +60,7 @@ struct GSManagerPrivate {
+     /* State */
+     guint active : 1;
+     guint lock_active : 1;
++    guint reported_locked : 1;
+ 
+     guint dialog_up : 1;
+ 
+@@ -78,6 +79,7 @@ struct GSManagerPrivate {
+ enum {
+     ACTIVATED,
+     DEACTIVATED,
++    LOCKED_CHANGED,
+     AUTH_REQUEST_BEGIN,
+     AUTH_REQUEST_END,
+     LAST_SIGNAL
+@@ -198,6 +200,20 @@ gs_manager_set_throttled (GSManager *manager,
+     }
+ }
+ 
++gboolean
++gs_manager_get_locked (GSManager *manager) {
++    return manager->priv->active && manager->priv->lock_active;
++}
++
++static void
++update_locked (GSManager *manager) {
++    gboolean locked = gs_manager_get_locked (manager);
++    if (manager->priv->reported_locked != locked) {
++        manager->priv->reported_locked = locked;
++        g_signal_emit (manager, signals[LOCKED_CHANGED], 0, locked);
++    }
++}
++
+ void
+ gs_manager_enable_locker (GSManager *manager,
+                           gboolean lock_active) {
+@@ -215,6 +231,7 @@ gs_manager_enable_locker (GSManager *manager,
+         gs_debug ("Setting lock active: %d", lock_active);
+         gs_window_set_lock_active (window, lock_active);
+     }
++    update_locked (manager);
+ }
+ 
+ static gboolean
+@@ -401,6 +418,9 @@ gs_manager_class_init (GSManagerClass *klass) {
+                       g_cclosure_marshal_VOID__VOID,
+                       G_TYPE_NONE,
+                       0);
++    signals[LOCKED_CHANGED] =
++        g_signal_new ("locked-changed", G_TYPE_FROM_CLASS (object_class), G_SIGNAL_RUN_LAST, 0,
++                      NULL, NULL, g_cclosure_marshal_VOID__BOOLEAN, G_TYPE_NONE, 1, G_TYPE_BOOLEAN);
+     signals[AUTH_REQUEST_BEGIN] =
+         g_signal_new ("auth-request-begin",
+                       G_TYPE_FROM_CLASS (object_class),
+@@ -1090,6 +1110,7 @@ gs_manager_activate (GSManager *manager) {
+     manager->priv->active = TRUE;
+ 
+     show_windows (manager->priv->windows);
++    update_locked (manager);
+ 
+     g_signal_emit (manager, signals[ACTIVATED], 0);
+ 
+diff --git a/src/gs-manager.h b/src/gs-manager.h
+index 43c4332..22d02d0 100644
+--- a/src/gs-manager.h
++++ b/src/gs-manager.h
+@@ -68,6 +68,8 @@ gboolean
+ gs_manager_activate_saver (GSManager *manager,
+                            gboolean active);
+ gboolean
++gs_manager_get_locked (GSManager *manager);
++gboolean
+ gs_manager_cycle (GSManager *manager);
+ 
+ void
+diff --git a/src/gs-monitor.c b/src/gs-monitor.c
+index f19d7e7..c5e61f6 100644
+--- a/src/gs-monitor.c
++++ b/src/gs-monitor.c
+@@ -58,6 +58,11 @@ gs_monitor_class_init (GSMonitorClass *klass) {
+     object_class->finalize = gs_monitor_finalize;
+ }
+ 
++static void
++manager_locked_changed_cb (GSManager *manager, gboolean locked, GSMonitor *monitor) {
++    gs_listener_dbus_set_locked (monitor->priv->listener_dbus, locked);
++}
++
+ static void
+ manager_deactivated_cb (GSManager *manager, GSMonitor *monitor) {
+     gs_listener_dbus_activate_saver (monitor->priv->listener_dbus, FALSE);
+@@ -211,6 +216,9 @@ gs_monitor_init (GSMonitor *monitor) {
+     connect_listener_signals (monitor);
+ 
+     monitor->priv->manager = gs_manager_new ();
++    g_signal_connect_object (monitor->priv->manager, "locked-changed",
++                             G_CALLBACK (manager_locked_changed_cb), monitor, 0);
++    gs_listener_dbus_set_locked (monitor->priv->listener_dbus, gs_manager_get_locked (monitor->priv->manager));
+     g_signal_connect (monitor->priv->manager, "deactivated",
+                       G_CALLBACK (manager_deactivated_cb), monitor);
+ }

@@ -1,0 +1,14 @@
+--- a/sesman/chansrv/chansrv.c
++++ b/sesman/chansrv/chansrv.c
+@@ -1061,7 +1061,10 @@ my_api_close_response(int chan_id)
+         struct xrdp_api_data *ad = (struct xrdp_api_data *)trans->callback_data;
+         ad->chan_id = -1;
+         g_drdynvcs[chan_id].xrdp_api_trans = NULL;
+-        if (ad->waiting_close)
++        /* An acknowledgement has its own frame. If DATA_FIRST has exposed
++         * a larger pending payload, EOF is the only unambiguous indication
++         * that the stream ended before the complete payload arrived. */
++        if (ad->waiting_close && ad->remaining == 0)
+         {
+             struct stream *reply = trans_get_out_s(trans, 4);
+             if (reply != NULL)
