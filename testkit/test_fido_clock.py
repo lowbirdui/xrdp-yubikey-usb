@@ -70,17 +70,20 @@ class CommandTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
-        self.opts = fixture(self.directory)
+        # Exercise path aliases even on hosts whose temporary directory has no 8.3 name.
+        child = self.directory / "child"
+        child.mkdir()
+        self.opts = fixture(child / "..")
 
     def test_only_selected_identity_and_options(self):
         with mock.patch.dict(os.environ, dict.fromkeys(("SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_SK_PROVIDER", "SSH_SK_HELPER", "SSH_PKCS11_HELPER"), "discard")):
             args, env = clock.ssh_command(self.opts, "synthetic-ssh")
-        self.assertEqual(args[1:6], ["-T", "-F", "none", "-i", str(self.opts.identity)])
+        self.assertEqual(args[1:6], ["-T", "-F", "none", "-i", str(self.opts.identity.resolve(strict=True))])
         self.assertEqual(args[-7:], ["-p", "2222", "-l", "TestUser", "--", "192.0.2.1", clock.REMOTE])
         self.assertEqual(args.count("-i"), 1)
         self.assertFalse({"SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_SK_PROVIDER", "SSH_SK_HELPER", "SSH_PKCS11_HELPER"} & env.keys())
         self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "never")
-        self.assertEqual(env["CLOCK_KNOWN_HOSTS"], str(self.opts.known_hosts))
+        self.assertEqual(env["CLOCK_KNOWN_HOSTS"], str(self.opts.known_hosts.resolve(strict=True)))
         for value in ("ControlMaster=no", "IdentityAgent=none", "PasswordAuthentication=no", "ForwardAgent=no",
                       "CertificateFile=none", "PubkeyAcceptedAlgorithms=sk-ssh-ed25519@openssh.com"):
             self.assertIn(value, args)
@@ -130,8 +133,8 @@ class CommandTests(unittest.TestCase):
                   "passwordauthentication": "no", "kbdinteractiveauthentication": "no"}
         for k, v in wanted.items():
             self.assertEqual(entries.get(k), [v], k)
-        self.assertEqual([Path(v) for v in entries["identityfile"]], [self.opts.identity])
-        self.assertEqual([Path(v) for v in entries["userknownhostsfile"]], [self.opts.known_hosts])
+        self.assertEqual([Path(v) for v in entries["identityfile"]], [self.opts.identity.resolve(strict=True)])
+        self.assertEqual([Path(v) for v in entries["userknownhostsfile"]], [self.opts.known_hosts.resolve(strict=True)])
 
     @unittest.skipUnless(os.name == "nt", "requires Windows console API")
     def test_redirected_windows_stderr_has_no_interactive_console(self):
