@@ -22,6 +22,12 @@ def property_value(unit, key):
 
 
 def fixture(folder):
+    base = Path(PILOT).parent
+    sys.path.insert(0, str(base))
+    from pilot import profiles
+    if Path(profiles.__file__).resolve() != base / "pilot/profiles.py":
+        raise RuntimeError("installed-pilot-required")
+    profile = profiles.allowed(profiles.DEFAULT.name)
     uid = pwd.getpwnam("yubirdp-guard")
     parent = os.pidfd_open(os.getpid())
     device = os.open(folder / "device-events", os.O_RDONLY | os.O_NONBLOCK)
@@ -30,7 +36,8 @@ def fixture(folder):
         link.connect(str(folder / "link"))
         fds = (parent, device, link.fileno(), ready)
         guard = subprocess.Popen(["/usr/bin/python3", "-ISB", PILOT, "guard", str(parent),
-                                  str(parent), str(device), str(link.fileno()), str(ready)],
+                                  str(parent), str(device), str(link.fileno()), str(ready),
+                                  profile.name],
                                  pass_fds=fds, user=uid.pw_uid, group=uid.pw_gid, extra_groups=[])
         os.close(ready)
         if os.read(receive, 1) != b"1":

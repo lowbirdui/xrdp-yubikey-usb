@@ -1,0 +1,8 @@
+xrdp-yubikey-usb
+
+This USB package is distributed under the Apache License, Version 2.0.
+See the accompanying LICENSE file.
+
+backend/ts_urb.py adapts code by Cong Zhang from congzhangzh/FreeRDP at
+b156e51b6e6528a23bb622ca8ae46b75b3924f7e. The copyright and modification
+notice in that file applies.

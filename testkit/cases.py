@@ -4,9 +4,14 @@ from itertools import permutations
 ACTORS = ("A", "B", "C")
 SURFACES = ("usb", "hidraw", "input", "pcsc", "services", "app")
 STAGES = ("setup", "initial", "reboot", "update", "removed", "final")
+XFCE = "xfce-x11"
+PLASMA = "plasma-wayland"
+PLATFORMS = (XFCE, PLASMA)
 
 
-def matrix():
+def matrix(platform=XFCE):
+    if platform not in PLATFORMS:
+        raise ValueError("unknown-platform")
     cases = {}
 
     def add(stage, name, measurement, **expected):
@@ -33,9 +38,13 @@ def matrix():
     add("final", "reinstall", "transition")
 
     for stage in ("initial", "reboot", "update", "final"):
-        add(stage, "desktop", "counters", tls_connections=3, enforcing_guests=1,
-            standard_accounts_without_sudo=3, successful_password_logins=3,
-            passwords_entered_per_login=1, distinct_xfce_desktops=3, resumed_desktops=3)
+        desktop = dict(tls_connections=3, enforcing_guests=1, standard_accounts_without_sudo=3,
+                       successful_password_logins=3, passwords_entered_per_login=1)
+        if platform == PLASMA:
+            add(stage, "desktop", "plasma-desktop", **desktop, distinct_plasma_wayland_desktops=3,
+                distinct_kwin_processes=3, distinct_xrdp_channel_servers=3, resumed_desktops=3)
+        else:
+            add(stage, "desktop", "counters", **desktop, distinct_xfce_desktops=3, resumed_desktops=3)
         add(stage, "parallel", "parallel")
         for a in ACTORS:
             add(stage, f"usb.{a}", "interfaces", owner=a)
@@ -56,7 +65,9 @@ def matrix():
     actions = {
         "unplug": dict(remaining_old_bindings=0, completed_old_transfers_after_release=0),
         "replug": dict(successful_new_owner_operations=1, reactivated_old_bindings=0),
-        "lock": dict(successful_screen_locks=1, foreign_successes=0),
+        "lock": dict(successful_screen_locks=1, foreign_successes=0, remaining_old_bindings=0,
+                     usable_old_handles_after=0, new_bindings_while_locked=0,
+                     successful_new_owner_operations_after_unlock=1),
         "disconnect": dict(remaining_old_bindings=0, successful_local_operations=1),
         "reconnect": dict(preauth_bindings=0, resumed_desktops=1,
                           new_authenticated_bindings=1, successful_new_owner_operations=1),

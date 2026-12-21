@@ -1,4 +1,8 @@
-# Build and operate the Fedora 45 pilot
+# Build and operate the historical Fedora 45 pilot
+
+For the current Xfce and Plasma Wayland packages, see [the build guide](T57.md).
+The instructions and package checksums below apply only to the historical
+Xfce release. Start from a checkout of tag `pilot-0.1.0-6.4.1`.
 
 Use a Fedora 45 x86_64 build environment with Python 3.11 or newer, rpm-build,
 cpio, systemd development macros and the Fedora build dependencies of xrdp

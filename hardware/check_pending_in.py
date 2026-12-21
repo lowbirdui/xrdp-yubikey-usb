@@ -162,7 +162,7 @@ def run(timeout, emit, report):
     probe.require_owner_session(uid)
     with ExitStack() as stack:
         deadline = time.monotonic() + timeout
-        channel = CurrentSession(stack, deadline).open(private=True)
+        channel = CurrentSession(stack, deadline).open_info()
         probe.require(channel.read(4) == struct.pack("=I", 1), "connected-xrdp-peer-required")
         node = probe.locate()
         pin = os.open(node, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)

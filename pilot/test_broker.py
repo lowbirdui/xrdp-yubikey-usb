@@ -10,9 +10,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from dataclasses import replace
+from pilot.profiles import YUBIKEY
 from pilot.account import account_watch, configured_session, selected_uid
 from pilot.binding import Refused, Session, choose_session, command, verify_peer
-from pilot.broker import await_release
+from pilot.supervisor import await_release
 from pilot.ipc import receive, send
 from pilot.vhci import hs_ports, make_rule, Attachment, recover_rule
 
@@ -87,6 +89,21 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(Refused):
             make_rule("/devices/platform/vhci_hcd.0/usb9/9-*")
 
+    def test_generation_marker_is_explicit_and_bounded(self):
+        port = "/devices/platform/vhci_hcd.0/usb9/9-1"
+        self.assertNotIn("YUBIRDP_GENERATION", make_rule(port))
+        self.assertIn('ENV{YUBIRDP_GENERATION}="0000002a"', make_rule(port, generation=42))
+        for value in (False, 0, -1, 0xffffffff, "1"):
+            with self.assertRaises(Refused):
+                make_rule(port, generation=value)
+
+    def test_unknown_pcsc_status_is_not_absence(self):
+        from pilot.vhci import check_pcsc
+        for exc in (PermissionError(), OSError("synthetic")):
+            for failures in ([exc], [FileNotFoundError(), exc]):
+                with patch.object(Path, "lstat", side_effect=failures), self.assertRaises(type(exc)):
+                    check_pcsc()
+
     def test_grant_rejects_replaced_vhci_generation(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -107,7 +124,7 @@ class PilotTests(unittest.TestCase):
             dev.mkdir()
             (dev / "idVendor").write_text("1050")
             (dev / "idProduct").write_text("0407")
-            descriptors = bytes(168)
+            descriptors = bytes(8) + bytes.fromhex("50 10 07 04") + bytes(156)
             (dev / "descriptors").write_bytes(descriptors)
             iface = dev / "9-1:1.0"
             iface.mkdir()
@@ -122,6 +139,7 @@ class PilotTests(unittest.TestCase):
                     (node / "subsystem").symlink_to(root / "usbmisc")
             att = Attachment.__new__(Attachment)
             att.device, att.handles, att.authorized_paths, att.keyboard = dev, [], [], None
+            att.attached = True
             self.assertEqual(len(att.nodes()), 5)
             props = "YUBIRDP_SELECTED_PORT=1\nPCSCLITE_IGNORE=1\nLIBINPUT_IGNORE_DEVICE=1\n"
             device_stat = SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_uid=0,
@@ -132,12 +150,17 @@ class PilotTests(unittest.TestCase):
                 flags[path.name] = mode
                 return orig_open("/dev/null", mode)
             try:
-                with patch("pilot.vhci.WIN_DEVICE", hashlib.sha256(descriptors[:18]).digest()), patch(
-                        "pilot.vhci.WIN_CONFIG", hashlib.sha256(descriptors[18:]).digest()), patch.object(
-                        att, "verify_generation"), patch.object(att, "verify_nodes"), patch(
+                att.profile = replace(YUBIKEY, device_sha256=hashlib.sha256(descriptors[:18]).digest(),
+                                      config_sha256=hashlib.sha256(descriptors[18:]).digest())
+                with patch.object(att, "verify_generation"), patch.object(att, "verify_nodes"), patch(
                         "pilot.vhci.command", return_value=props), patch("os.open", side_effect=open_dummy), patch(
                         "os.fstat", return_value=device_stat), patch("fcntl.ioctl"), patch("os.fchown") as chown:
-                    att.authorize(uid)
+                    def armed(nodes):
+                        self.assertIsNone(nodes)
+                        self.assertIsNotNone(att.keyboard)
+                        chown.assert_not_called()
+                        return True
+                    att.authorize(uid, armed)
                 legacy = [(fd, owner) for fd, p, owner in att.authorized_paths if p.name == "hiddev2"]
                 self.assertEqual(len(legacy), 1)
                 self.assertEqual(legacy[0][1], 0)

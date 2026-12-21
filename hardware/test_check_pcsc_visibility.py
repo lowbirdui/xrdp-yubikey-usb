@@ -1,7 +1,6 @@
 """Offline regression checks for the Fedora PC/SC list and role evidence."""
 import ctypes as C
 import json
-import hashlib
 import io
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
@@ -12,6 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import check_pcsc_visibility as probe
+from pilot import profiles, vhci
 
 
 class Function:
@@ -108,20 +108,19 @@ class PCSC(unittest.TestCase):
                         probe.marked_port(vhci)
 
     def test_published_policy_only_after_same_generation(self):
-        class Changed(Exception):
-            pass
         with tempfile.TemporaryDirectory() as work:
             node = Path(work)
             data = bytes(range(168))
             (node / "descriptors").write_bytes(data)
-            port = SimpleNamespace(WIN_DEVICE=hashlib.sha256(data[:18]).digest(),
-                                   WIN_CONFIG=hashlib.sha256(data[18:]).digest())
+            profile = profiles.DEFAULT
             props = {"usb_parent":{"pcsc_ignore":True}, "ccid_interface":{"pcsc_ignore":True}}
-            for versions, state, expect in ((["a","b"],"empty","changed"),
+            for versions, state, expect in ((["a","a"],"empty","mismatch"), (["a","b"],"empty","changed"),
                                             (["a","a"],"nonempty","BLOCKED"), (["a","a"],"empty","PASS")):
                 out = {}
                 with ExitStack() as stack:
-                    stack.enter_context(patch.object(probe, "installed_vhci", return_value=port))
+                    stack.enter_context(patch.object(probe, "installed_policy", return_value=(vhci, profile)))
+                    if expect != "mismatch":
+                        verify = stack.enter_context(patch.object(profiles.DeviceProfile, "verify_descriptors"))
                     stack.enter_context(patch.object(probe, "marked_port", return_value=(node,0,123)))
                     stack.enter_context(patch.object(probe, "standard_user", return_value=1002))
                     stack.enter_context(patch.object(probe.sys, "stdin", io.TextIOWrapper(io.BytesIO(b"private roles"))))
@@ -129,6 +128,11 @@ class PCSC(unittest.TestCase):
                     stack.enter_context(patch.object(probe, "generation", side_effect=versions))
                     stack.enter_context(patch.object(probe, "snapshot", return_value=(("private metadata",),props)))
                     stack.enter_context(patch.object(probe, "local_list", return_value=state))
+                    if expect == "mismatch":
+                        with self.assertRaisesRegex(probe.Blocked,"descriptor-mismatch"):
+                            probe.observe("B",out)
+                        self.assertNotIn("udev",out)
+                        continue
                     if expect == "changed":
                         with self.assertRaisesRegex(probe.Blocked,"authorization-or-policy-changed"):
                             probe.observe("B",out)
@@ -137,6 +141,7 @@ class PCSC(unittest.TestCase):
                         self.assertEqual(probe.observe("B",out)[0],expect)
                         self.assertEqual(out["udev"],props)
                         self.assertNotIn("private",json.dumps(out))
+                    verify.assert_called_once_with(data[:18], (data[18:],))
 
 if __name__ == "__main__":
     unittest.main()

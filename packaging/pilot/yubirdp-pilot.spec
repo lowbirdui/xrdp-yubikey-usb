@@ -4,9 +4,9 @@
 
 Name:           yubirdp-pilot
 Version:        0.1.0
-Release:        6.4.1%{?dist}
+Release:        6.4.5%{?dist}
 Summary:        Explicitly configured single-workstation xrdp USB pilot
-License:        Apache-2.0 AND LicenseRef-Project
+License:        Apache-2.0
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 BuildRequires:  python3 >= 3.11
@@ -26,18 +26,29 @@ An opt-in systemd service starts a fresh supervisor for the configured account.
 %setup -q
 
 %check
+root=%{buildroot}%{_libexecdir}/%{name}
+test ! -e "$root/transport/descriptor_probe.py"
 python3 -B -m unittest discover -s pilot -p 'test_*.py' -v
 python3 -B -m unittest discover -s backend -p 'test_*.py' -v
 python3 -B -m unittest discover -s transport -p 'test_*.py' -v
 python3 -B -c 'from pilot.vhci import make_rule; print(make_rule("/devices/platform/vhci_hcd.0/usb2/2-1"), end="")' > 72-yubirdp-pilot.rules
 udevadm verify 72-yubirdp-pilot.rules
+cd "$root"
+test -s launch.py
+python3 -ISB - <<'PY'
+import sys
+sys.path.insert(0, ".")
+import pilot.broker, pilot.guard, pilot.locker_client
+import pilot.supervisor, pilot.worker, pilot.profiles, pilot.vhci
+import backend.usbip_backend, transport.session_transport
+PY
 
 %install
 root=%{buildroot}%{_libexecdir}/%{name}
 install -d "$root"/{pilot,transport,backend} %{buildroot}%{_sysusersdir}
 install -m 0644 pilot/launch.py "$root"/
-for path in pilot/account.py pilot/binding.py pilot/broker.py pilot/ipc.py pilot/locker.py pilot/locker_client.py pilot/vhci.py pilot/worker.py \
-    transport/rdpeusb.py transport/descriptor_probe.py transport/session_transport.py \
+for path in pilot/account.py pilot/binding.py pilot/broker.py pilot/supervisor.py pilot/profiles.py pilot/origin.py pilot/guard.py pilot/ipc.py pilot/locker.py pilot/locker_client.py pilot/vhci.py pilot/worker.py \
+    transport/rdpeusb.py transport/scope.py transport/session_transport.py \
     backend/ts_urb.py backend/usbip_backend.py; do
     install -m 0644 "$path" "$root/$path"
 done
@@ -57,11 +68,23 @@ install -m 0600 /dev/null %{buildroot}%{_sysconfdir}/%{name}/account
 %attr(0700,root,root) %dir %{_sysconfdir}/%{name}
 %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/%{name}/account
 %{_unitdir}/%{name}.service
-%license backend/LICENSE
+%license backend/LICENSE backend/NOTICE
 %{_libexecdir}/%{name}/
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Mon Dec 21 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.5
+- Apache-2.0 ausweisen und den Herkunftshinweis mitliefern.
+
+* Mon Dec 21 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.4
+- Einheitliche gerahmte Deskriptordiagnose und Prüfung der installierten Module.
+- Gemeinsame Quellen in beiden Archiven mit LF-Zeilenenden.
+
+* Mon Dec 21 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.3
+- Gemeinsames Geräteprofil für Transport, Broker und Gerätefreigabe.
+
+* Mon Dec 21 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.2
+- Share the connection lifecycle and mandatory authenticated transport with the Plasma profile.
 * Thu Dec 10 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.1
 - Validate the VHCI direction before a standard configuration or interface select.
 * Thu Dec 10 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4

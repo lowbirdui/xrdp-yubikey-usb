@@ -1,0 +1,25 @@
+[Unit]
+Description=USB-Weiterleitung für Plasma-Arbeitsplatz %i
+After=systemd-logind.service systemd-udevd.service xrdp.service xrdp-sesman.service
+Wants=systemd-logind.service systemd-udevd.service
+ConditionFileNotEmpty=/etc/yubirdp-plasma/accounts
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecCondition=/usr/bin/python3 -ISB /usr/libexec/yubirdp-plasma/launch.py check
+ExecStartPre=/usr/sbin/modprobe vhci_hcd
+ExecStart=/usr/bin/python3 -ISB /usr/libexec/yubirdp-plasma/launch.py broker %i
+Restart=always
+RestartSec=3s
+RestartSteps=4
+RestartMaxDelaySec=30s
+UMask=0077
+NoNewPrivileges=yes
+# Der Eingabewächter hält Gerätegriff und Filter bis zum Abbau.
+KillMode=mixed
+SendSIGKILL=no
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=multi-user.target

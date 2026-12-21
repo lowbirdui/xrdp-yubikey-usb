@@ -167,7 +167,7 @@ class CliTests(unittest.TestCase):
                       patch.object(check, "interrupt_endpoint", return_value=(0x85, 8)), patch.object(check.probe, "hidraw_for"),
                       patch.object(check.probe, "otp_status", side_effect=check.probe.MeasurementError("otp-status-response")),
                       patch.object(check, "Transfer") as transfer, self.assertRaisesRegex(check.probe.MeasurementError, expect)):
-                    session.return_value.open.return_value = channel
+                    session.return_value.open_info.return_value = channel
                     check.run(5, Mock(), result)
                 self.assertEqual(result["status"], "FAIL")
                 transfer.assert_not_called()

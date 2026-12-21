@@ -19,10 +19,12 @@ INFO = b"\x00\xa2\x01\x81\x68FIDO_2_0\x03\x50" + bytes(16)
 
 
 class Software(unittest.TestCase):
-    def test_selects_exact_profile_ignoring_non_yubico(self):
+    def test_requires_single_explicit_profile(self):
         for codec in ("utf-16","utf-8-sig"):
-            self.assertEqual(cli.selected((PROFILE+"*;"+FAKE_A).encode(codec)), FAKE_A)
-        for value in (FAKE_A+";"+FAKE_B, "*", FAKE_A+";-"+FAKE_A, FAKE_A.replace("0407","0403")):
+            self.assertEqual(cli.selected((PROFILE+FAKE_A+";").encode(codec)), FAKE_A)
+        for value in (FAKE_A+";"+FAKE_B, "*", "*;"+FAKE_A, FAKE_A+";*", FAKE_A+"?", FAKE_A+"*",
+                      FAKE_A+";-"+FAKE_A, FAKE_A+";"+FAKE_A, FAKE_A.replace("0407","0403"),
+                      FAKE_A+"\nusbdevicestoredirect:i:1", FAKE_A+"\n"+PROFILE+FAKE_A):
             with self.assertRaises(win.Observation):
                 cli.selected((PROFILE+value).encode())
 

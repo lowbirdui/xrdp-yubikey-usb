@@ -2,30 +2,28 @@
 import io
 import socket
 import struct
-import sys
+from contextlib import ExitStack
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from descriptor_probe import Channel
-from rdpeusb import (CALLBACK, PROXY, ProbeError, configuration, descriptor, device_offer,
-                     handshake, read_descriptors, words)
+from backend import ts_urb
+from transport import descriptor_probe as probe
+from transport.rdpeusb import PROXY, ProbeError, configuration, device_offer, words
+from transport.session_transport import DeviceLink
+from transport.test_session_transport import discovery_channels
 
 
 class Scripted:
     def __init__(self, inbound=b""):
         self.data = io.BytesIO(inbound)
-        self.sent = []
 
     def read(self, length):
         data = self.data.read(length)
         if len(data) != length:
             raise ProbeError("channel-closed")
         return data
-
-    def send(self, data):
-        self.sent.append(data)
 
 
 def offer(hw=r"USB\VID_1050&PID_0407"):
@@ -35,67 +33,67 @@ def offer(hw=r"USB\VID_1050&PID_0407"):
     return data + words(28, 2, 0x600, 0x200, 0, 0, 0)
 
 
-def completion(req, payload):
-    return words(PROXY | CALLBACK, 0, 0x101, req, 8, 8, 0, 0, len(payload)) + payload
-
-
 CONFIG = bytes.fromhex("09 02 19 00 01 01 00 80 32 "
                        "09 04 00 00 01 03 00 00 00 "
                        "07 05 81 03 08 00 0a")
-DEVICE = bytes.fromhex("12 01 00 02 00 00 00 40 50 10 07 04 00 05 00 00 00 01")
+
+YUBIKEY = (0x1050, 0x0407)
 
 
 class Wire(unittest.TestCase):
-    def test_exact_handshake_wire(self):
-        channel = Scripted(words(0, 0, 1, 0, PROXY | 3, 0, 0x100, 1, 0, 0))
-        handshake(channel)
-        self.assertEqual(channel.sent, [
-            words(0, 0, 0x100, 1), words(0, 0, 1),
-            words(PROXY | 2, 0, 0x100, 1, 0, 0), words(PROXY | 2, 0, 1)])
-        with self.assertRaisesRegex(ProbeError, "capability-response"):
-            handshake(Scripted(words(0, 0, 1, 1)))
-
     def test_whole_device_and_one_product_only(self):
-        self.assertEqual(device_offer(Scripted(offer()).read, 0x0407), 5)
+        self.assertEqual(device_offer(Scripted(offer()).read, YUBIKEY), 5)
         for hw in (r"USB\VID_1050&PID_0406", r"USB\VID_1050&PID_0407&MI_01",
-                   r"USB\VID_1000&PID_0407"):
+                   r"USB\VID_1000&PID_0407", "USB\\VID_1050&PID_0407\0USB\\VID_1234&PID_0407"):
             with self.subTest(hw=hw), self.assertRaises(ProbeError):
-                device_offer(Scripted(offer(hw)).read, 0x0407)
+                device_offer(Scripted(offer(hw)).read, YUBIKEY)
+
+    def test_explicit_other_vendor_matches_only_its_offer(self):
+        selected = (0x1234, 0xabcd)
+        hw = "USB\\VID_1234&PID_ABCD&REV_0001\0USB\\VID_1234&PID_abcd"
+        self.assertEqual(device_offer(Scripted(offer(hw)).read, selected), 5)
+        for mismatch in ((0x1050, selected[1]), (selected[0], 0x0407)):
+            with self.subTest(mismatch=mismatch):
+                with self.assertRaisesRegex(ProbeError, "unselected-device"):
+                    device_offer(Scripted(offer(hw)).read, mismatch)
+
+    def test_invalid_identity_rejected_before_io(self):
+        for invalid in (None, 0x0407, list(YUBIKEY), (), (1,), (1, 2, 3),
+                        (True, 1), (1, False), (1.0, 2), ("*", 1), (1, None),
+                        (0, 1), (1, 0), (-1, 1), (1, -1), (65536, 1), (1, 65536)):
+            with self.subTest(invalid=invalid):
+                ch = Scripted()
+                with self.assertRaisesRegex(ProbeError, "invalid-vid-pid"):
+                    device_offer(ch.read, invalid)
+                self.assertEqual(ch.data.tell(), 0)
 
     def test_low_ids_are_valid_after_device_channel_handshake(self):
         for usb_id in (0, 1, 2, 3, 4):
             with self.subTest(usb_id=usb_id):
                 data = bytearray(offer())
                 struct.pack_into("<I", data, 16, usb_id)
-                self.assertEqual(device_offer(Scripted(data).read, 0x0407), usb_id)
+                self.assertEqual(device_offer(Scripted(data).read, YUBIKEY), usb_id)
         data = bytearray(offer())
         struct.pack_into("<I", data, 16, PROXY)
         with self.assertRaisesRegex(ProbeError, "device-interface-id"):
-            device_offer(Scripted(data).read, 0x0407)
+            device_offer(Scripted(data).read, YUBIKEY)
 
-    def test_coalesced_replies_and_complete_config(self):
-        ch = Scripted(completion(1, DEVICE) + completion(2, CONFIG[:9]) + completion(3, CONFIG))
-        result = read_descriptors(ch, 5, 0x0407)
-        self.assertEqual(result["configurations"][0]["interfaces"][0]["class"], 3)
-        self.assertEqual(result["configurations"][0]["bytes"], 25)
-        self.assertEqual(ch.sent[0], words(PROXY | 5, 0, 0x101, 1, CALLBACK))
-        self.assertEqual(ch.sent[1], bytes.fromhex(
-            "05000040 00000000 05010000 0c000000 0c000b00 01000000 00010000 12000000"))
-        self.assertEqual(ch.data.read(), b"")
-
-    def test_bad_request_reference_status_lengths(self):
-        for offset, new_value in ((0, 0), (8, 0x100), (12, 42), (16, 0),
-                                  (20, 7), (24, 1), (28, 1), (32, 19)):
-            with self.subTest(offset=offset):
-                raw = bytearray(completion(1, DEVICE))
-                struct.pack_into("<I", raw, offset, new_value)
-                with self.assertRaises(ProbeError):
-                    descriptor(Scripted(raw), 5, 1, 1, 0, 18)
-        with self.assertRaisesRegex(ProbeError, "channel-closed"):
-            descriptor(Scripted(completion(1, DEVICE)[:-1]), 5, 1, 1, 0, 18)
+    def test_transport_and_usbip_use_the_same_interface_and_packet_size(self):
+        for size in (0, 0x0800, 0x1000, 8, 0x0808):
+            with self.subTest(size=size):
+                raw = CONFIG[:22] + struct.pack("<H", size) + CONFIG[24:]
+                if size & 0x7ff:
+                    interface = ts_urb.Configuration(raw).defaults()[0]
+                    self.assertEqual(interface.endpoints[0x81][1], size)
+                    self.assertEqual(configuration(raw)["interfaces"][0]["class"], interface.class_code)
+                else:
+                    with self.assertRaisesRegex(ts_urb.BackendError, "endpoint-address-or-size"):
+                        ts_urb.Configuration(raw)
+                    with self.assertRaisesRegex(ProbeError, "endpoint-address-or-size"):
+                        configuration(raw)
 
     def test_embedded_lengths_and_missing_endpoints(self):
-        for loc, val in ((2, 24), (4, 2), (9, 0), (13, 2), (18, 8), (20, 0x80)):
+        for loc, val in ((2, 24), (4, 2), (9, 0), (13, 2), (18, 8), (20, 0x80), (22, 0)):
             with self.subTest(loc=loc), self.assertRaises(ProbeError):
                 raw = bytearray(CONFIG)
                 raw[loc] = val
@@ -107,7 +105,7 @@ class Sockets(unittest.TestCase):
         self.left, self.right = socket.socketpair()
         self.addCleanup(self.left.close)
         self.addCleanup(self.right.close)
-        self.ch = Channel(self.left, time.monotonic() + 2, [])
+        self.ch = probe.StatusChannel(self.left, time.monotonic() + 2)
 
     def test_fragmented_reads_do_not_consume_following_frame(self):
         def send():
@@ -129,36 +127,74 @@ class Sockets(unittest.TestCase):
         with self.assertRaisesRegex(ProbeError, "channel-closed"):
             self.ch.read(1)
 
-    def test_session_notification_wins_over_device_bytes(self):
-        guard, notify = socket.socketpair()
-        self.addCleanup(guard.close)
-        self.addCleanup(notify.close)
-        self.ch.guards.append(guard)
-        self.right.sendall(b"x")
-        notify.sendall(b"\0" * 4)
-        with self.assertRaisesRegex(ProbeError, "session-change"):
-            self.ch.read(1)
+    def test_status_observer_can_only_request_private_session_info(self):
+        session = object.__new__(probe.CurrentSession)
+        with ExitStack() as stack:
+            session.stack = stack
+            session.deadline = time.monotonic() + 2
+            self.right.sendall(bytes(4) + struct.pack("=I", 1))
+            with patch.object(session, "verified_socket", return_value=self.left):
+                self.assertEqual(session.open_info().read(4), struct.pack("=I", 1))
+            self.assertEqual(self.right.recv(384), struct.pack("=III372s", 1, 0x78726470, 0, b""))
+            self.assertFalse(hasattr(session, "open"))
 
-    @unittest.skipUnless(sys.platform == "linux", "Fedora/Linux socket queue semantics")
-    def test_separate_messages_at_chansrv_sized_receives(self):
-        received = []
-        def read_peer():
-            time.sleep(0.03)
-            for _ in range(3):
-                received.append(self.right.recv(32768))
-        worker = threading.Thread(target=read_peer, daemon=True)
-        worker.start()
-        for packet in (bytes(12), bytes(24), bytes(32)):
-            self.ch.send(packet)
-        worker.join(timeout=1)
-        self.assertEqual(received, [bytes(12), bytes(24), bytes(32)])
+    def test_replaced_peer_closes_socket(self):
+        session = object.__new__(probe.CurrentSession)
+        session.peer_pid, session.deadline, session.endpoint = 42, time.monotonic() + 2, "fixture"
+        with patch.object(probe.socket, "AF_UNIX", 1, create=True), patch.object(probe.socket, "socket") as make, \
+                patch.object(session, "verify_peer", return_value=43):
+            with self.assertRaisesRegex(ProbeError, "chansrv-replaced"):
+                session.verified_socket()
+            make.return_value.close.assert_called_once_with()
 
-    @unittest.skipUnless(sys.platform == "linux", "Fedora/Linux socket send")
-    def test_partial_send_aborts_without_retry(self):
-        with patch.object(socket.socket, "send", return_value=2) as send:
-            with self.assertRaisesRegex(ProbeError, "partial-send"):
-                self.ch.send(bytes(12))
-            send.assert_called_once()
+
+class FramedProbe(unittest.IsolatedAsyncioTestCase):
+    async def run_probe(self, channels):
+        report = {"observed": []}
+        with patch.object(probe, "CurrentSession") as session, \
+                patch.object(DeviceLink, "endpoint", side_effect=channels) as endpoint:
+            await probe.probe(0x0407, 1, report)
+            self.assertEqual([x.args[0] for x in endpoint.await_args_list], ["info", "control", "device"])
+            self.assertTrue(all(x.args[1] is session.return_value.bound_endpoint for x in endpoint.await_args_list))
+        return report
+
+    async def test_same_framed_handshake_and_descriptor_requests(self):
+        channels = discovery_channels(YUBIKEY, YUBIKEY)
+        report = await self.run_probe(channels)
+        self.assertEqual(report["descriptors"]["vid_pid"], "1050:0407")
+        self.assertEqual(report["descriptors"]["configurations"][0]["bytes"], 18)
+        self.assertEqual(report["stage"], "local-channel-handles-closed")
+        handshake = (words(0, 0, 0x100, 1), words(0, 0, 1),
+                     words(PROXY | 2, 0, 0x100, 1, 0, 0), words(PROXY | 2, 0, 1))
+        for ch in channels[1:]:
+            self.assertEqual(ch.writer.packets[:4], [words(len(p)) + p for p in handshake])
+            self.assertEqual(ch.writer.packets[-1], words(0))
+        self.assertEqual(channels[2].writer.packets[5], words(32) + bytes.fromhex(
+            "05000040 00000000 05010000 0c000000 0c000b00 01000000 00010000 12000000"))
+
+    async def test_close_confirmation_is_required(self):
+        channels = discovery_channels(YUBIKEY, YUBIKEY)
+        ch = channels[2]
+        write = ch.writer.write
+        ch.writer.write = lambda data: ch.reader.feed_eof() if data == bytes(4) else write(data)
+        with self.assertRaisesRegex(ProbeError, "close-ack-unavailable"):
+            await self.run_probe(channels)
+
+    async def test_no_retry_with_legacy_protocol(self):
+        channels = discovery_channels(YUBIKEY, (0x1234, 0x0407))
+        with self.assertRaisesRegex(ProbeError, "device-identity"):
+            await self.run_probe(channels)
+
+    async def test_malformed_completion_aborts_discovery(self):
+        for offset, value in ((0, 0), (8, 0x100), (12, 42), (16, 0),
+                              (20, 7), (24, 1), (28, 1), (32, 19)):
+            with self.subTest(offset=offset):
+                def malformed(req, data):
+                    packet = bytearray(words(PROXY | 0x100, 0, 0x101, req, 8, 8, 0, 0, len(data)) + data)
+                    struct.pack_into("<I", packet, offset, value)
+                    return packet
+                with self.assertRaises(ProbeError):
+                    await self.run_probe(discovery_channels(YUBIKEY, YUBIKEY, reply=malformed))
 
 
 if __name__ == "__main__":

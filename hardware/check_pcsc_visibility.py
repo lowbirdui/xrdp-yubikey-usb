@@ -118,9 +118,9 @@ def udev(node):
             "seat_access_excluded":not ({b"seat", b"uaccess"} & tags or any(t.startswith(b"xaccess-") for t in tags))}
 
 
-def snapshot(node, owner_uid):
+def snapshot(node, owner_uid, ccid_interface):
     interfaces = [p for p in node.iterdir() if (p / "bInterfaceNumber").is_file()
-                  and (p / "bInterfaceNumber").read_text().strip() == "02"
+                  and (p / "bInterfaceNumber").read_text().strip() == f"{ccid_interface:02x}"
                   and (p / "bInterfaceClass").read_text().strip() == "0b"]
     need(len(interfaces) == 1, "ccid-interface-unconfirmed")
     major, minor = (int(s) for s in (node / "dev").read_text().split(":"))
@@ -143,12 +143,18 @@ def verdict(state, policy):
     return "PASS", "global-reader-list-empty"
 
 
-def installed_vhci():
+def installed_policy():
     base = Path("/usr/libexec/yubirdp-pilot")
     sys.path.insert(0, str(base))
-    from pilot import vhci
-    need(Path(vhci.__file__) == base / "pilot/vhci.py", "installed-pilot-required")
-    return vhci
+    from pilot import profiles, vhci
+    need(Path(vhci.__file__).resolve() == base / "pilot/vhci.py" and
+         Path(profiles.__file__).resolve() == base / "pilot/profiles.py", "installed-pilot-required")
+    try:
+        profile = profiles.allowed(profiles.DEFAULT.name)
+    except vhci.Refused:
+        raise Blocked("invalid-installed-profile") from None
+    need(profile.ccid_interface is not None, "ccid-profile-required")
+    return vhci, profile
 
 
 def marked_port(vhci):
@@ -182,7 +188,7 @@ def observe(role, result):
     result["measurement_stage"] = "service-invocation"
     initial_generation = generation()
     result["measurement_stage"] = "installed-pilot-policy"
-    vhci = installed_vhci()
+    vhci, profile = installed_policy()
     result["measurement_stage"] = "selected-kernel-port"
     selection = marked_port(vhci)
     node = selection[0]
@@ -190,10 +196,12 @@ def observe(role, result):
     try:
         result["measurement_stage"] = "cached-usb-descriptors"
         raw = (node / "descriptors").read_bytes()
-        need(len(raw) == 168 and hashlib.sha256(raw[:18]).digest() == vhci.WIN_DEVICE
-             and hashlib.sha256(raw[18:]).digest() == vhci.WIN_CONFIG, "descriptor-mismatch")
+        try:
+            profile.verify_descriptors(raw[:18], (raw[18:],))
+        except vhci.Refused:
+            raise Blocked("descriptor-mismatch") from None
         result["measurement_stage"] = "initial-udev-and-device"
-        before = snapshot(node, owner)
+        before = snapshot(node, owner, profile.ccid_interface)
         need(os.path.samestat(node.stat(), os.fstat(fd)) and marked_port(vhci) == selection,
              "selected-port-changed")
         result["measurement_stage"] = "system-pcsc-list"
@@ -204,7 +212,7 @@ def observe(role, result):
         except (OSError, UnicodeError, subprocess.SubprocessError):
             state = "pcsc-list-unavailable"
         result["measurement_stage"] = "final-udev-and-device"
-        after = snapshot(node, owner)
+        after = snapshot(node, owner, profile.ccid_interface)
         need(os.path.samestat(node.stat(), os.fstat(fd)) and marked_port(vhci) == selection and
              before == after and initial_generation == generation(), "authorization-or-policy-changed")
         result["generation_sha256"] = initial_generation

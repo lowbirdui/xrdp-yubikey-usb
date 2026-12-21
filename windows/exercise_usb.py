@@ -20,7 +20,7 @@ METHOD = {0: ("00:03:01:01", "HID-feature-read"), 1: ("01:03:00:00", "CTAP-getIn
 STATES = {"USABLE", "UNAVAILABLE", "BLOCKED"}
 
 
-TARGET_PATTERN = re.compile(r"USB\\VID_1050&PID_([0-9A-F]{4})\\[^\\;\s]{1,200}")
+TARGET_PATTERN = re.compile(r"USB\\VID_1050&PID_([0-9A-F]{4})\\[^\\;\s*?\[\]]{1,200}")
 
 
 def target_product(target):
@@ -31,13 +31,13 @@ def target_product(target):
 def selected(data):
     require(len(data) <= 1024 * 1024, "profile-size")
     text = data.decode("utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
-    match = re.findall(r"^\s*usbdevicestoredirect:s:([^\r\n]*)", text, re.M | re.I)
-    require(len(match) == 1, "profile-selector")
-    entries = [s.strip().upper() for s in match[0].split(";")]
-    devices = [s for s in entries if target_product(s)]
-    require(len(devices) == 1 and target_product(devices[0]) == "0407"
-            and "-" + devices[0] not in entries, "profile-target")
-    return devices[0]
+    rows = [line.strip() for line in text.splitlines()
+            if re.match(r"^\s*usbdevicestoredirect\s*:", line, re.I)]
+    prefix = "usbdevicestoredirect:s:"
+    require(len(rows) == 1 and rows[0].lower().startswith(prefix), "profile-selector")
+    entries = [item.strip().upper() for item in rows[0][len(prefix):].split(";") if item.strip()]
+    require(len(entries) == 1 and target_product(entries[0]) == "0407", "profile-target")
+    return entries[0]
 
 
 def row(state, reason):

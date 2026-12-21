@@ -8,7 +8,7 @@ import sys
 # -I discards the script directory as well as environment-controlled paths.
 # -S prevents site hooks; only the project's root-owned package tree is added.
 sys.path.insert(0, "/usr/libexec/yubirdp-pilot")
-from pilot import broker, worker
+from pilot import broker, worker, guard
 from pilot.account import selected_uid
 from pilot.binding import Refused
 
@@ -36,7 +36,7 @@ if __name__ == "__main__":
         if role == "worker":
             asyncio.run(worker.run_worker(sys.argv[2:]))
         elif role == "guard":
-            worker.run_guard(sys.argv[2:])
+            guard.run_guard(sys.argv[2:])
         else:
             sys.exit(2)
     except Exception as e:
