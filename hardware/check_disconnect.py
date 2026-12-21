@@ -14,11 +14,18 @@ import time
 
 from exercise_usb import check_owner, hidraw_for, locate, require_owner_session
 
-installed = Path("/usr/libexec/yubirdp-pilot")
+# Die Statusprobe gehört zum Quellbaum und ist kein Bestandteil der RPMs.
 project = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(project if (project / "transport" / "descriptor_probe.py").is_file() else installed))
-from transport.descriptor_probe import CurrentSession
+if not (project / "transport" / "descriptor_probe.py").is_file():
+    raise SystemExit("Hardwareprüfung aus dem vollständigen Projektbaum starten.")
+sys.path.insert(0, str(project))
+from transport import descriptor_probe
 from transport.rdpeusb import ProbeError
+
+if Path(descriptor_probe.__file__).resolve() != project / "transport/descriptor_probe.py":
+    raise SystemExit("Abweichende Transportquelle.")
+CurrentSession = descriptor_probe.CurrentSession
+
 
 def utc():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -36,7 +43,7 @@ def observe():
     before = (node / "devnum").read_text()
     with ExitStack() as stack:
         session = CurrentSession(stack, time.monotonic() + 24)
-        channel = session.open(private=True)
+        channel = session.open_info()
         if channel.read(4) != struct.pack("=I", 1):
             raise ValueError("connected-xrdp-peer-required")
         fd = stack.enter_context(path.open("r+b", buffering=0))

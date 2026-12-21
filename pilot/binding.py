@@ -78,28 +78,33 @@ def choose_session(owner_id=None):
     raise Refused("logind-inventory-unstable")
 
 
-def select_from_entries(entries, owner_id):
-    sessions = []
-    user_logins = []
-    for entry in entries:
-        try:
-            props = command("/usr/bin/loginctl", "show-session", entry.name, "--all")
-        except Refused as exc:
-            if str(exc) != "logind-show-session-failed" or entry.name == owner_id:
-                raise
+def session_properties(entry, owner_id):
+    try:
+        reply = command("/usr/bin/loginctl", "show-session", entry.name, "--all")
+    except Refused as exc:
+        if str(exc) == "logind-show-session-failed" and entry.name != owner_id:
             try:
                 entry.stat()
             except FileNotFoundError:
                 raise SessionVanished from None
-            raise
-        d = {}
-        for row in props.splitlines():
-            field, sep, value = row.partition("=")
-            if sep and field in SESSION_FIELDS:
-                must(field not in d, "ambiguous-logind-property")
-                d[field] = value
-        must(d.get("Id") == entry.name and d.get("User", "").isdigit()
-             and d.get("Class"), "incomplete-logind-record")
+        raise
+    fields = {}
+    for row in reply.splitlines():
+        key, sep, value = row.partition("=")
+        if sep and key in SESSION_FIELDS:
+            must(key not in fields, "ambiguous-logind-property")
+            fields[key] = value
+    must(fields.get("Id") == entry.name and fields.get("Class")
+         and re.fullmatch(r"[0-9]{1,10}", fields.get("User", "")),
+         "incomplete-logind-record")
+    return fields
+
+
+def select_from_entries(entries, owner_id):
+    sessions = []
+    user_logins = []
+    for entry in entries:
+        d = session_properties(entry, owner_id)
         if d.get("Class") not in ("manager", "manager-early", "manager-light") and d.get("User", "").isdigit():
             user_logins.append((d["User"], d.get("Id")))
         required = {"Id": entry.name, "Service": "xrdp-sesman", "Type": "x11", "Class": "user",
@@ -129,21 +134,26 @@ def login_directory_watch():
     return fd
 
 
-def session_watch(sess):
-    # logind session_set_locked_hint saves and replaces the session state file.
-    # Watch the old inode before the confirming D-Bus snapshot. Any change revokes
-    # this generation, including a fast lock/unlock between two user-space polls.
+def watch_session(session, current):
+    """Bei einer Änderung der beobachteten logind-Datei die Bindung widerrufen."""
+    must(re.fullmatch(r"[A-Za-z0-9]+", session.id), "invalid-session-id")
     lib = ctypes.CDLL(None, use_errno=True)
     fd = lib.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
     must(fd >= 0, "logind-watch-open")
     try:
-        path = f"/run/systemd/sessions/{sess.id}".encode("ascii")
+        path = f"/run/systemd/sessions/{session.id}".encode("ascii")
         mask = 0x0002 | 0x0004 | 0x0008 | 0x0400 | 0x0800
-        must(lib.inotify_add_watch(fd, path, mask) >= 0 and choose_session(sess.id) == sess, "logind-watch-race")
+        must(lib.inotify_add_watch(fd, path, mask) >= 0, "logind-watch-add")
+        must(current() == session
+             and not select.select([fd], [], [], 0)[0], "logind-watch-race")
         return fd
     except BaseException:
         os.close(fd)
         raise
+
+
+def session_watch(sess):
+    return watch_session(sess, lambda: choose_session(sess.id))
 
 
 def exe_is(pid, name):

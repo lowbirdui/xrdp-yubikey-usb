@@ -2,13 +2,17 @@
 param([Parameter(Mandatory=$true)][string]$RdpFile)
 $ErrorActionPreference = 'Stop'
 try {
-    $selector = @(Get-Content -LiteralPath $RdpFile | Where-Object { $_ -match '^\s*usbdevicestoredirect:s:' })
-    if ($selector.Count -ne 1) { throw 'usb-selector-lines' }
-    $entries = @(($selector[0] -replace '^\s*usbdevicestoredirect:s:', '') -split ';' |
-        ForEach-Object { $_.Trim() })
-    $targets = @($entries | Where-Object { $_ -match '^USB\\VID_1050&PID_[0-9a-f]{4}\\[^\\;]+$' })
-    if ($targets.Count -ne 1 -or $entries -contains ('-' + $targets[0])) { throw 'usb-selector-target' }
-    $target = $targets[0]
+    $item = Get-Item -LiteralPath $RdpFile
+    if ($item.Length -gt 1048576) { throw 'usb-selector-size' }
+    $selector = @([IO.File]::ReadAllLines($item.FullName) | Where-Object { $_ -match '^\s*usbdevicestoredirect\s*:' })
+    if ($selector.Count -ne 1 -or $selector[0] -notmatch '^\s*usbdevicestoredirect:s:(.*)$') {
+        throw 'usb-selector-lines'
+    }
+    $entries = @($Matches[1] -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($entries.Count -ne 1 -or $entries[0] -notmatch '^USB\\VID_1050&PID_0407\\[^\\;\s*?\[\]]{1,200}$') {
+        throw 'usb-selector-target'
+    }
+    $target = $entries[0]
     $product = [Convert]::ToUInt16(([regex]::Match($target, '(?i)PID_([0-9a-f]{4})')).Groups[1].Value,16)
     function Get-Binding {
         $device = @(Get-PnpDevice -PresentOnly -InstanceId $target -ErrorAction Stop)

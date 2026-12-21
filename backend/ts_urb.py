@@ -19,8 +19,13 @@ class Interface:
     number: int
     alternate: int
     endpoints: dict
-    boot_keyboard: bool
     class_code: int
+    subclass: int
+    protocol: int
+
+    @property
+    def boot_keyboard(self):
+        return (self.class_code, self.subclass, self.protocol) == (3, 1, 1)
 
 
 class Configuration:
@@ -44,14 +49,14 @@ class Configuration:
                         "interface-endpoints")
                 number, alt, declared = entry[2:5]
                 require((number, alt) not in self.interfaces, "duplicate-interface")
-                interface = Interface(number, alt, {}, entry[5:8] == bytes((3, 1, 1)), entry[5])
+                interface = Interface(number, alt, {}, *entry[5:8])
                 self.interfaces[(number, alt)] = interface
             elif kind == 5:
                 require(interface is not None and size >= 7, "unexpected-endpoint")
                 address, attrs = entry[2:4]
                 packet = int.from_bytes(entry[4:6], "little")
                 require(address & 15 and not address & 0x70 and address not in interface.endpoints
-                        and packet > 0, "endpoint-address-or-size")
+                        and (packet & 0x7ff) > 0, "endpoint-address-or-size")
                 interface.endpoints[address] = (attrs & 3, packet)
             pos += size
         require(interface is not None and len(interface.endpoints) == declared, "interface-endpoints")

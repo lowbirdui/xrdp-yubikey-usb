@@ -7,13 +7,11 @@ import signal
 import socket
 import struct
 import sys
-import hashlib
 
 from .binding import must
+from .profiles import allowed
 from .ipc import receive, send
 
-WIN_DEVICE = bytes.fromhex("2bd99b4b77badbe508f089b39341845e53280d1355dcc804398abd10c6d8febf")
-WIN_CONFIG = bytes.fromhex("3c33f09304f04a2664403b4ac013c2045b7d8f7fce0ee394a39fa1eec8d01cb3")
 ATTACH = struct.Struct("!cBII32s32s")
 
 
@@ -48,7 +46,8 @@ async def run_worker(args):
     from backend.usbip_backend import CcidProfile, serve_usbip
     from transport.session_transport import BoundEndpoint, open_device
 
-    parent, channel, uid, pid, scope = args
+    parent, channel, uid, pid, scope, profile_name = args
+    profile = allowed(profile_name)
     restrict()
     libc = ctypes.CDLL(None, use_errno=True)
     must(libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == int(parent),
@@ -70,12 +69,12 @@ async def run_worker(args):
 
         link = None
         try:
-            async with open_device(0x0407, timeout=30, connect_factory=endpoint) as link:
-                device_hash = hashlib.sha256(link.device_descriptor).digest()
-                must(len(link.configs) == 1, "configuration-count-changed")
-                conf_hash = hashlib.sha256(link.configs[0]).digest()
-                must(link.vid_pid == (0x1050, 0x0407) and device_hash == WIN_DEVICE
-                     and conf_hash == WIN_CONFIG and link.high_speed is False, "windows-descriptor-mismatch")
+            # Erst nach der ausgehandelten URBDRC-Version an den Broker melden.
+            async with open_device(profile.vid_pid, timeout=30, connect_factory=endpoint,
+                                   on_control_ready=lambda: send(ipc, b"control-ready")) as link:
+                must(link.vid_pid == profile.vid_pid and link.high_speed is profile.high_speed,
+                     "unexpected-device-offer")
+                device_hash, conf_hash = profile.verify_descriptors(link.device_descriptor, link.configs)
                 send(ipc, ATTACH.pack(b"A", link.high_speed, link.control.wire_id, link.device.wire_id,
                                       device_hash, conf_hash))
                 await readable(ipc)
@@ -89,17 +88,21 @@ async def run_worker(args):
                     async def authorize():
                         await readable(ipc)
                         ack, _ = receive(ipc)
-                        must(ack == b"keyboard-grabbed", "keyboard-guard-ended")
+                        must(ack == b"nodes-authorized", "device-guard-ended")
                         gate.set()
 
                     async def before_input(endpoint_address):
+                        must(profile.keyboard_interface is not None, "unexpected-keyboard")
                         await gate.wait()
 
                     async with asyncio.TaskGroup() as tasks:
                         authorization = tasks.create_task(authorize())
                         try:
-                            profile = CcidProfile((0x1050, 0x0407), WIN_DEVICE, WIN_CONFIG, 2)
-                            await serve_usbip(kernel, devid, link, before_input=before_input, ccid_profile=profile)
+                            ccid = None
+                            if profile.ccid_interface is not None:
+                                ccid = CcidProfile(profile.vid_pid, device_hash, conf_hash,
+                                                   profile.ccid_interface)
+                            await serve_usbip(kernel, devid, link, before_input=before_input, ccid_profile=ccid)
                         finally:
                             authorization.cancel()
                 finally:
@@ -107,27 +110,3 @@ async def run_worker(args):
         finally:
             if link is not None:
                 send(ipc, b"close-ack" if link.close_acknowledged else b"close-unconfirmed")
-
-
-def run_guard(args):
-    # This second unprivileged user holds a duplicate of the evdev grab across
-    # death of the broker or the protocol worker. Its UID differs from both.
-    broker_pidfd, worker_pidfd, evdev, transport, readyfd = map(int, args)
-    restrict()
-    poller = select.poll()
-    for fd in (broker_pidfd, worker_pidfd, evdev):
-        poller.register(fd, select.POLLERR | select.POLLHUP | (select.POLLIN if fd != evdev else 0))
-    with socket.socket(fileno=transport) as connection:
-        os.write(readyfd, b"1")
-        os.close(readyfd)
-        events = poller.poll()
-        if not any(fd == evdev for fd, _ in events):
-            try:
-                connection.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            # Keep the grab through kernel detach. No input reads or forwarding.
-            end = select.poll()
-            end.register(evdev, select.POLLHUP | select.POLLERR)
-            end.poll()
-    os.close(evdev)

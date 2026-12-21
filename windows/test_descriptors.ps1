@@ -22,3 +22,42 @@ $two[21]=1
 $cfg = [RdpUsbMeasurement.HubDescriptors]::ParseConfiguration($two, 0)
 if ($cfg.bNumInterfaces -ne 1 -or $cfg.interfaces.Count -ne 1 -or $cfg.bytes -ne 27) { throw 'alternate-setting' }
 '8 synthetic Windows descriptor-parser checks passed'
+
+# Stop at the first device lookup. No real PnP or USB calls in this test.
+function Test-ProfileSelection {
+    function Get-PnpDevice {
+        param([switch]$PresentOnly, [string]$InstanceId)
+        if ($InstanceId -cne $fixture) { throw 'usb-unexpected-target' }
+        throw 'usb-synthetic-target'
+    }
+    $fixture = 'USB\VID_1050&PID_0407\FIXTURE-A'
+    $prefix = 'usbdevicestoredirect:s:'
+    $reader = Join-Path $PSScriptRoot 'read_usb_descriptors.ps1'
+    $file = [IO.Path]::GetTempFileName()
+    try {
+        $cases = @(
+            ,@($fixture, 'usb-synthetic-target')
+            ,@(($fixture + ';'), 'usb-synthetic-target')
+            ,@(('*;' + $fixture), 'usb-selector-target')
+            ,@(($fixture + ';-' + $fixture), 'usb-selector-target')
+            ,@(($fixture + ';' + $fixture), 'usb-selector-target')
+            ,@(($fixture + '?'), 'usb-selector-target')
+            ,@($fixture.Replace('0407','0406'), 'usb-selector-target')
+            ,@(($fixture + [Environment]::NewLine + $prefix + $fixture), 'usb-selector-lines')
+        )
+        foreach ($case in $cases) {
+            [IO.File]::WriteAllText($file, $prefix + $case[0], [Text.Encoding]::Unicode)
+            $report = & $reader -RdpFile $file
+            $code = $LASTEXITCODE
+            $result = ($report -join [Environment]::NewLine) | ConvertFrom-Json
+            if ($code -ne 1 -or $result.status -ne 'BLOCKED' -or $result.reason -cne $case[1]) {
+                throw ("unexpected-profile-selection expected={0} code={1} reason={2}" -f $case[1], $code, $result.reason)
+            }
+        }
+        '8 synthetic profile-selection checks passed'
+    } finally {
+        Remove-Item -LiteralPath $file
+    }
+}
+Test-ProfileSelection
+exit 0

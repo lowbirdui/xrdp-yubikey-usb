@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from pilot import locker
+from pilot import locker, origin
 from pilot.binding import Refused
 from pilot.ipc import receive, send
 
@@ -130,29 +130,29 @@ c.recv(1)
             directory = os.open(work, os.O_DIRECTORY)
             self.stack.callback(os.close, directory)
             record = Path(work) / "locker-17"
-            locker.bind_origin(directory, first, os.getpid())
+            origin.bind_origin(directory, first, os.getpid())
             original = record.read_bytes()
-            locker.bind_origin(directory, first, os.getpid())
+            origin.bind_origin(directory, first, os.getpid())
             self.assertEqual(record.read_bytes(), original)
             with subprocess.Popen([sys.executable, "-IB", "-c", "import sys; sys.stdin.read()"],
                                   stdin=subprocess.PIPE) as second:
                 try:
                     with self.assertRaisesRegex(Refused, "origin-changed"):
-                        locker.bind_origin(directory, first, second.pid)
-                    locker.bind_origin(directory, fresh, second.pid)
+                        origin.bind_origin(directory, first, second.pid)
+                    origin.bind_origin(directory, fresh, second.pid)
                     self.assertEqual(record.read_bytes(), original)
                 finally:
                     second.stdin.close()
-            with patch.object(locker, "process_start", return_value=0), self.assertRaisesRegex(Refused, "origin-changed"):
-                locker.bind_origin(directory, first, os.getpid())
+            with patch.object(origin, "process_start", return_value=0), self.assertRaisesRegex(Refused, "origin-changed"):
+                origin.bind_origin(directory, first, os.getpid())
             record.write_bytes(b"partial")
             with self.assertRaisesRegex(Refused, "origin-changed"):
-                locker.bind_origin(directory, first, os.getpid())
+                origin.bind_origin(directory, first, os.getpid())
             self.assertEqual(record.read_bytes(), b"partial")
             record.unlink()
             record.symlink_to(Path(work) / "absent")
             with self.assertRaises(OSError):
-                locker.bind_origin(directory, first, os.getpid())
+                origin.bind_origin(directory, first, os.getpid())
             self.assertFalse((Path(work) / "absent").exists())
 
     def test_helper_failure_and_timeout_never_return_passed_fd(self):

@@ -30,10 +30,13 @@ def result(status=0, data=b"", actual=None, ts_result=b""):
                            output_count=len(data) if actual is None else actual, ts_result=ts_result)
 
 
-def config_result():
+def config_result(config=CFG):
     body = struct.pack("<II", 0x51512121, 2)
-    for num, cls, address, kind, handle in ((0, 3, 0x81, 3, PIPE_IN), (1, 11, 2, 2, PIPE_OUT)):
-        body += struct.pack("<HBBBBBBII", 36, num, 0, cls, 0, 0, 0, 400 + num, 1)
+    for num, address, kind, handle in ((0, 0x81, 3, PIPE_IN), (1, 2, 2, PIPE_OUT)):
+        # Both fixtures have one nine-byte interface and one seven-byte endpoint per pipe.
+        start = 9 + 16 * num
+        cls, sub, proto = config[start + 5:start + 8]
+        body += struct.pack("<HBBBBBBII", 36, num, 0, cls, sub, proto, 0, 400 + num, 1)
         body += struct.pack("<HBBIIII", 64, address, 1, kind, handle, 65536, 0)
     return struct.pack("<HHI", len(body) + 8, 0, 0) + body
 
@@ -68,9 +71,13 @@ class Link:
         await self.end.wait()
 
 
-class TestTranslation(unittest.IsolatedAsyncioTestCase):
+class UsbipSocketCase(unittest.IsolatedAsyncioTestCase):
+    config = CFG
+    keyboard_gate = True
+
     async def asyncSetUp(self):
         self.link = Link()
+        self.link.configs = (self.config,)
         self.host, sock = socket.socketpair()
         self.host.setblocking(False)
         self.loop = asyncio.get_running_loop()
@@ -83,7 +90,8 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
             self.gate_entered.set()
             await self.gate_open.wait()
 
-        self.service = asyncio.create_task(serve_usbip(sock, VID_DEVID, self.link, before_input=before_input))
+        gate = before_input if self.keyboard_gate else None
+        self.service = asyncio.create_task(serve_usbip(sock, VID_DEVID, self.link, before_input=gate))
 
     async def asyncTearDown(self):
         self.host.close()
@@ -115,10 +123,42 @@ class TestTranslation(unittest.IsolatedAsyncioTestCase):
         packet, size, data, answer = await self.take()
         self.assertEqual(struct.unpack_from("<HHI", packet), (len(packet), 0, 41))
         self.assertEqual(packet[8:16], struct.pack("<II", 1, 2))
-        self.assertEqual((packet[-len(CFG):], size, data), (self.link.configs[0], 0, None))
-        answer.set_result(result(ts_result=config_result()))
+        self.assertEqual((packet[-len(self.config):], size, data), (self.config, 0, None))
+        answer.set_result(result(ts_result=config_result(self.config)))
         await self.ack(3, 1, 0, 0)
 
+
+class TestVendorInterfaces(UsbipSocketCase):
+    """Two class-ff interfaces, no boot keyboard, no CCID profile or vendor-specific hook."""
+    config = bytes.fromhex("09 02 29 00 02 01 00 80 32 "
+                           "09 04 00 00 01 ff 00 00 00 07 05 81 03 40 00 04 "
+                           "09 04 01 00 01 ff 00 00 00 07 05 02 02 40 00 01")
+    keyboard_gate = False
+
+    async def test_control_interrupt_bulk_and_unsupported_zero_packet(self):
+        await self.configure()
+        incoming = bytes.fromhex("c0 11 00 00 00 00 04 00")
+        outgoing = bytes.fromhex("40 12 00 00 00 00 03 00")
+        for seq, request, expected, size, payload, response in (
+            (2, submit(2, 1, 0, 4, incoming), struct.pack("<HHIIII", 28, 0x32, 42, 0, 11, 5000) + incoming,
+             4, None, b"read"),
+            (3, submit(3, 0, 0, 3, outgoing, b"set"), struct.pack("<HHIIII", 28, 0x32, 43, 0, 8, 5000) + outgoing,
+             3, b"set", b""),
+            (4, submit(4, 1, 1, 2), struct.pack("<HHIII", 16, 9, 44, PIPE_IN, 3), 2, None, b"in"),
+            (5, submit(5, 0, 2, 3, body=b"out"), struct.pack("<HHIII", 16, 9, 45, PIPE_OUT, 0), 3, b"out", b""),
+        ):
+            with self.subTest(sequence=seq):
+                await self.send(request)
+                packet, length, data, answer = await self.take()
+                self.assertEqual((packet, length, data), (expected, size, payload))
+                answer.set_result(result(data=response, actual=size))
+                await self.ack(3, seq, 0, size, response)
+        await self.send(submit(6, 0, 2, 64, body=bytes(64), flags=0x40))
+        await self.ack(3, 6, -95, 0)
+        self.assertTrue(self.link.calls.empty())
+
+
+class TestTranslation(UsbipSocketCase):
     async def test_control_in_and_out_fragmentation(self):
         incoming = bytes.fromhex("a1 01 00 03 01 00 04 00")
         outgoing = bytes.fromhex("21 09 00 03 01 00 03 00")

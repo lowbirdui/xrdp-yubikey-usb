@@ -1,4 +1,5 @@
 """Read-only Fedora inventory; output contains only public versions, counts and USB class data."""
+import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import json
@@ -7,6 +8,10 @@ import platform
 import re
 import subprocess
 import sys
+
+
+XFCE = "xfce-x11"
+PLASMA = "plasma-wayland"
 
 
 def query(args, pattern):
@@ -50,19 +55,37 @@ def usb_inventory(bus=Path("/sys/bus/usb/devices")):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--platform", choices=(XFCE, PLASMA), default=XFCE)
+    args = parser.parse_args()
     if platform.system() != "Linux":
         print(json.dumps({"status": "BLOCKED", "reason": "requires-linux"}))
         return 2
     state = {"at": datetime.now(timezone.utc).isoformat(), "kernel": platform.release(),
              "fedora": query(["rpm", "-E", "%{fedora}"], "[0-9]+"),
              "selinux": query(["getenforce"], "Enforcing|Permissive|Disabled")}
-    state["packages"] = {
-        pkg: query(["rpm", "-q", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}", pkg],
-                   r"[-A-Za-z0-9_.+~^]+")
-        for pkg in ("xrdp", "xorgxrdp", "xfce4-session")
-    }
+    packages = ("xrdp", "xorgxrdp", "xfce4-session")
+    units = ("xrdp", "xrdp-sesman")
+    if args.platform == PLASMA:
+        state["platform"] = PLASMA
+        packages = ("xrdp-plasma-lab", "yubirdp-plasma", "kwin", "plasma-workspace", "pipewire")
+        units += tuple(f"yubirdp-plasma@{slot}.service" for slot in (1, 2, 3))
+    state["packages"] = {}
+    for pkg in packages:
+        pattern = r"[-A-Za-z0-9_.+~^]+"
+        if args.platform == PLASMA:
+            pattern = re.escape(pkg) + r"-[0-9]+(?:\.[0-9]+)+-[A-Za-z0-9_.+~^]+\.x86_64"
+        state["packages"][pkg] = query(
+            ["rpm", "-q", "--qf", "%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}", pkg], pattern)
+    if args.platform == PLASMA:
+        versions = state["versions"] = {key: state[key] for key in ("kernel", "fedora")}
+        for field, package in (("xrdp", "xrdp-plasma-lab"), ("kwin", "kwin"),
+                               ("plasma_workspace", "plasma-workspace"), ("pipewire", "pipewire")):
+            rpm = state["packages"][package]
+            release = rpm[len(package)+1:].removesuffix(".x86_64") if rpm else None
+            versions[field] = release if field == "xrdp" or not release else release.split("-")[0]
     state["active"] = {name: query(["systemctl", "is-active", name], "active")
-                       for name in ("xrdp", "xrdp-sesman")}
+                       for name in units}
     try:
         state["usb"] = usb_inventory()
         state["hidraw_nodes"] = sum(1 for path in Path("/dev").iterdir()

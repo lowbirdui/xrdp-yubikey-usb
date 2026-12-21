@@ -8,7 +8,14 @@ import re
 import sys
 import uuid
 
-from cases import ACTORS, STAGES, SURFACES, matrix
+from cases import ACTORS, PLASMA, PLATFORMS, STAGES, SURFACES, XFCE, matrix
+
+
+PLASMA_VERSIONS = ("fedora", "kernel", "xrdp", "kwin", "plasma_workspace", "pipewire")
+# Eigenständiger Sollwert des Abnahmekits, unabhängig vom laufenden Broker.
+YUBIKEY_ID = "1050:0407"
+YUBIKEY_INTERFACES = {"00:03:01:01", "01:03:00:00", "02:0b:00:00"}
+YUBIKEY_NODES = {"usb": 1, "hidraw": 2, "input": 1}
 
 
 class Invalid(ValueError):
@@ -64,23 +71,51 @@ def checked_package(value):
     need(pattern(value["sha256"], "[0-9a-f]{64}"), "rpm-sha256")
 
 
-def header(value, cases):
-    fields(value, ("schema", "run", "commit", "systems", "stages", "records"))
-    need(type(value["schema"]) is int and value["schema"] == 1, "schema")
+def plasma_package(package, name, fedora):
+    """Die Labor-RPMs haben Epoch 0, eine numerische Version und ein Fedora-Release."""
+    checked_package(package)
+    match = re.fullmatch(re.escape(name) + r"-(?:0:)?([0-9]+(?:\.[0-9]+)+-[0-9]+(?:\.[0-9]+)*\.fc"
+                         + re.escape(fedora) + r")\.x86_64", package["nevra"])
+    need(match is not None and len(package["nevra"]) <= 128, "platform-rpm")
+    return match[1]
+
+
+def plasma_order(release):
+    # Nur die zuvor geprüften numerischen Versionen und Releases desselben Fedora.
+    # Getrennte Tupel verhindern, dass die Release-Nummer die Version überstimmt.
+    version, revision = release.rsplit(".fc", 1)[0].split("-")
+    return tuple(tuple(map(int, field.split("."))) for field in (version, revision))
+
+
+def header(value, cases, platform=XFCE):
+    need(platform in PLATFORMS, "unknown-platform")
+    plasma = platform == PLASMA
+    names = ("schema", "run", "commit", "systems", "stages", "records")
+    fields(value, names + (("platform", "xrdp_package") if plasma else ()))
+    need(type(value["schema"]) is int and value["schema"] == (2 if plasma else 1), "schema")
+    if plasma:
+        need(value["platform"] == platform, "platform-mismatch")
     try:
         need(str(uuid.UUID(value["run"])) == value["run"], "run-id")
     except (TypeError, AttributeError, ValueError):
         raise Invalid("run-id") from None
     need(pattern(value["commit"], "[0-9a-f]{40}|[0-9a-f]{64}"), "commit")
     systems = value["systems"]
-    fields(systems, ("windows_builds", "mstsc_versions", "fedora", "kernel", "xrdp", "xorgxrdp",
-                     "app", "key_models", "firmwares"))
+    common = ("windows_builds", "mstsc_versions", "app", "key_models", "firmwares")
+    fields(systems, common + (PLASMA_VERSIONS if plasma else ("fedora", "kernel", "xrdp", "xorgxrdp")))
     for name in ("windows_builds", "mstsc_versions", "key_models", "firmwares"):
         fields(systems[name], ACTORS)
     for name, item in systems.items():
         values = item.values() if isinstance(item, dict) else [item]
         for version in values:
             need(pattern(version, r"[A-Za-z0-9][A-Za-z0-9 _.+~^():-]{0,100}"), "system-version")
+    if plasma:
+        need(pattern(systems["fedora"], r"[1-9][0-9]+"), "fedora-release")
+        for component in ("kernel", "kwin", "plasma_workspace", "pipewire"):
+            need(pattern(systems[component], r"[0-9]+(?:\.[0-9]+)+(?:[-+~.][A-Za-z0-9_.+~^-]+)?"),
+                 "desktop-version")
+        release = plasma_package(value["xrdp_package"], "xrdp-plasma-lab", systems["fedora"])
+        need(systems["xrdp"] == release, "xrdp-version-mismatch")
     fields(value["stages"], STAGES)
     previous = None
     for stage in STAGES:
@@ -105,6 +140,12 @@ def header(value, cases):
          "changed-package-name-or-arch")
     for field in ("nevra", "sha256"):
         need(packages["initial"][field] != packages["update"][field], "no-package-update")
+    if plasma:
+        versions = [plasma_package(packages[s], "yubirdp-plasma", systems["fedora"])
+                    for s in ("initial", "update")]
+        need(plasma_order(versions[0]) < plasma_order(versions[1]), "no-package-upgrade")
+        need(all(packages[s]["sha256"] != value["xrdp_package"]["sha256"]
+                 for s in ("initial", "update")), "shared-package-digest")
     need(type(value["records"]) is dict and set(value["records"]) <= set(cases), "record-index")
     for digest in value["records"].values():
         need(pattern(digest, "[0-9a-f]{64}"), "record-digest")
@@ -151,13 +192,50 @@ def reference(facts):
          and not trials["disabled"]["app_accepted"], "reference-causality")
 
 
+def measured_inventory(root, record, info):
+    """Ein eigener Beleg je Eigentümer und Phase bzw. Wiederherstellung."""
+    digest = record["facts"]["inventory_sha256"]
+    need(pattern(digest, "[0-9a-f]{64}"), "inventory-digest")
+    data = load_file(root, f"records/{digest}.json")
+    need(hashlib.sha256(data).hexdigest() == digest, "inventory-hash-mismatch")
+    inventory = decode(data)
+    fields(inventory, ("platform", "run", "commit", "package", "id", "at", "status", "facts"))
+    prefix, _, pair = record["id"].partition(".isolation.")
+    owner = pair.split(".")[-1]
+    need(inventory["id"] == f"{prefix}.inventory.{owner}" and inventory["status"] == "MEASURED"
+         and all(inventory[k] == record[k] for k in ("platform", "run", "commit", "package")),
+         "inventory-scope")
+    need(timestamp(info["start"]) <= timestamp(inventory["at"]) <= timestamp(record["at"]),
+         "inventory-time")
+    fields(inventory["facts"], ("pcsc", "services"))
+    for surface, alias in (("pcsc", "R"), ("services", "S")):
+        entry = inventory["facts"][surface]
+        fields(entry, ("method", "exit", "targets"))
+        methods = ("pcsc-readers", "pcsc-not-installed") if surface == "pcsc" else ("system-and-user-services",)
+        need(entry["method"] in methods and type(entry["exit"]) is int and entry["exit"] == 0,
+             "inventory-incomplete")
+        aliases = entry["targets"]
+        need(type(aliases) is list and all(pattern(k, alias + "[1-9][0-9]{0,4}") for k in aliases)
+             and len(set(aliases)) == len(aliases)
+             and not (entry["method"] == "pcsc-not-installed" and aliases), "inventory-targets")
+        need(len(aliases) == record["facts"]["surfaces"][surface]["discovered"],
+             "inventory-count-mismatch")
+    return inventory["id"], digest
+
+
 def assess(case_id, kind, expected, facts, run, info):
+    plasma = run.get("platform") == PLASMA
     if kind == "counters":
         exact(facts, expected)
+    elif kind == "plasma-desktop":
+        fields(facts, set(expected) | {"versions", "xrdp_package"})
+        exact({k: facts[k] for k in expected}, expected)
+        exact(facts["versions"], {k: run["systems"][k] for k in PLASMA_VERSIONS})
+        exact(facts["xrdp_package"], run["xrdp_package"])
     elif kind == "actors":
         fields(facts, set(expected) | {"vid_pid"})
         exact({k: facts[k] for k in expected}, expected)
-        need(pattern(facts["vid_pid"], "1050:[0-9a-f]{4}"), "test-vid-pid")
+        need(facts["vid_pid"] == YUBIKEY_ID, "test-vid-pid")
     elif kind == "reference":
         reference(facts)
     elif kind == "challenge":
@@ -176,8 +254,8 @@ def assess(case_id, kind, expected, facts, run, info):
             need(type(items) is list and len(items) > 0 and
                  all(pattern(i, r"[0-9a-f]{2}(:[0-9a-f]{2}){3}") for i in items)
                  and len(set(items)) == len(items), "interface-descriptors")
-        need(set(facts["windows"]) == set(facts["fedora"]) and
-             set(facts["used"]) <= set(facts["fedora"]), "incomplete-interface-set")
+        need(all(set(facts[key]) == YUBIKEY_INTERFACES for key in ("windows", "fedora", "used")),
+             "incomplete-interface-set")
     elif kind == "parallel":
         fields(facts, ("timebase", "operations"))
         need(facts["timebase"] == "single-monotonic-us", "clock-source")
@@ -192,7 +270,8 @@ def assess(case_id, kind, expected, facts, run, info):
         need(max(v["start"] for v in operations.values()) < min(v["end"] for v in operations.values()),
              "no-parallel-overlap")
     elif kind == "isolation":
-        fields(facts, ("visitor", "owner", "surfaces", "foreign_automatic_grants"))
+        names = ("visitor", "owner", "surfaces", "foreign_automatic_grants")
+        fields(facts, names + (("inventory_sha256",) if plasma else ()))
         need(all(facts[k] == v for k, v in expected.items()), "account-pair")
         need(type(facts["foreign_automatic_grants"]) is int and facts["foreign_automatic_grants"] == 0,
              "automatic-grant")
@@ -205,6 +284,8 @@ def assess(case_id, kind, expected, facts, run, info):
                  "missing-owner-control-or-foreign-access")
             if surface in ("usb", "hidraw", "app"):
                 need(n >= 1, "missing-required-surface")
+            if surface in YUBIKEY_NODES:
+                need(n == YUBIKEY_NODES[surface], "unexpected-yubikey-node-count")
     elif kind == "transition":
         fields(facts, ("action", "previous", "installed", "transaction_exit", "rpm_verify_exit"))
         is_upgrade = case_id.startswith("update.")
@@ -225,25 +306,30 @@ def assess(case_id, kind, expected, facts, run, info):
         raise Invalid("unsupported-measurement")
 
 
-def evaluate(root):
+def evaluate(root, platform=XFCE):
     root = root.resolve()
-    cases = matrix()
+    cases = matrix(platform)
     checked = datetime.now(timezone.utc).isoformat()
     report = {"checked_at": checked, "schema": 1, "run": None, "commit": None, "systems": None,
               "stages": None, "cases": {}, "release": False}
+    if platform == PLASMA:
+        report.update(schema=2, platform=platform, xrdp_package=None)
     run = None
     precondition = "no-run-manifest"
     try:
         candidate = decode(load_file(root, "run.json"))
-        header(candidate, cases)
+        header(candidate, cases, platform)
         run = candidate
         for key in ("run", "commit", "systems", "stages"):
             report[key] = run[key]
+        if platform == PLASMA:
+            report["xrdp_package"] = run["xrdp_package"]
     except FileNotFoundError:
         pass
     except (Invalid, OSError) as exc:
         precondition = str(exc) if isinstance(exc, Invalid) else "unreadable-manifest"
 
+    inventories = {}
     for case_id, (stage, kind, expected) in cases.items():
         row = dict(status="BLOCKED", reason=precondition, kind=kind, expected=expected,
                    measured_at=None, sha256=None, actual=None)
@@ -259,7 +345,10 @@ def evaluate(root):
             data = load_file(root, f"records/{digest}.json")
             need(hashlib.sha256(data).hexdigest() == digest, "record-hash-mismatch")
             record = decode(data)
-            fields(record, ("run", "id", "at", "commit", "package", "status", "facts"))
+            names = ("run", "id", "at", "commit", "package", "status", "facts")
+            fields(record, names + (("platform",) if platform == PLASMA else ()))
+            if platform == PLASMA:
+                need(record["platform"] == platform, "record-platform")
             info = run["stages"][stage]
             need(record["run"] == run["run"] and record["id"] == case_id
                  and record["commit"] == run["commit"] and record["package"] == info["package"],
@@ -272,11 +361,27 @@ def evaluate(root):
                 row.update(status=record["status"], reason="recorded-status")
                 continue
             need(record["status"] == "MEASURED", "unmeasured-result")
+            plasma_isolation = platform == PLASMA and kind == "isolation"
+            if plasma_isolation and type(record["facts"]) is dict and "inventory_sha256" not in record["facts"]:
+                row["reason"] = "missing-inventory"
+                continue
             assess(case_id, kind, expected, record["facts"], run, info)
+            if plasma_isolation:
+                try:
+                    inventory_id, inventory_digest = measured_inventory(root, record, info)
+                except FileNotFoundError:
+                    row["reason"] = "missing-inventory"
+                    continue
+                inventories.setdefault(inventory_id, []).append((inventory_digest, row))
             row.update(status="PASS", reason="verified-measurements", actual=record["facts"])
         except (Invalid, OSError, TypeError, RecursionError) as exc:
             code = str(exc) if isinstance(exc, Invalid) else "invalid-or-unreadable-record"
             row.update(status="FAIL", reason=code)
+    # Beide Gegenproben betreffen denselben Bestand. Keine Leserichtung bevorzugen.
+    for references in inventories.values():
+        if len({digest for digest, _ in references}) > 1:
+            for _, row in references:
+                row.update(status="FAIL", reason="conflicting-inventory", actual=None)
     report["release"] = all(row["status"] == "PASS" for row in report["cases"].values())
     return report
 
@@ -284,9 +389,11 @@ def evaluate(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
+    parser.add_argument("--platform", choices=PLATFORMS, default=XFCE,
+                        help="Abnahmeprofil. Ohne Angabe gilt das bisherige Xfce-Schema.")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    report = evaluate(args.run_directory)
+    report = evaluate(args.run_directory, args.platform)
     if args.json:
         print(json.dumps(report, ensure_ascii=True, indent=2))
     else:

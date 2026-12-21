@@ -209,7 +209,7 @@ class CliTests(unittest.TestCase):
                   patch.object(watch.probe, "require_owner_session"), patch.object(watch, "CurrentSession") as session,
                   patch.object(watch, "locked", return_value=False), patch.object(watch.probe, "locate", return_value=node),
                   self.assertRaisesRegex(watch.probe.MeasurementError, "workstation-profile-required")):
-                session.return_value.open.return_value = channel
+                session.return_value.open_info.return_value = channel
                 watch.run(Mock(timeout=2, event="lock"), emit, report)
             emit.assert_not_called()
             self.assertEqual(report["status"], "FAIL")

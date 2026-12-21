@@ -9,12 +9,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from pilot import broker
+from pilot import broker, supervisor
+from pilot.profiles import YUBIKEY
 from pilot.ipc import receive, send
 
 
 class WorkerCloseTest(unittest.TestCase):
-    def exercise(self, record, *, worker_exit=False, revoked=False, ancillary=False, early=False, before_grant=False):
+    def exercise(self, record, *, worker_exit=False, revoked=False, ancillary=False, early=False, before_grant=False, control=True):
         with ExitStack() as stack:
             temp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             # Keep eligibility watches quiet unless their simulated kernel event is requested.
@@ -33,25 +34,26 @@ class WorkerCloseTest(unittest.TestCase):
             row = SimpleNamespace(uid=2100, id="4", scope="session-4.scope")
             worker = stack.enter_context(subprocess.Popen(["/usr/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL))
             guard_process = stack.enter_context(subprocess.Popen(["/usr/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL))
-            guard = Mock(pid=guard_process.pid)
+            guard = Mock(pid=guard_process.pid, wait=Mock(return_value=0))
             attachment = Mock()
             attachment.device.is_dir.return_value = True
             attachment.nodes.return_value = [(None, Path(p)) for p in
-                    ("/dev/hidraw1", "/dev/hidraw2", "/dev/input/event1", "/dev/usb/hiddev1")]
+                    ("/dev/bus/usb/009/001", "/dev/hidraw1", "/dev/hidraw2", "/dev/input/event1", "/dev/usb/hiddev1")]
             attachment.devid = 2
             attachment.keyboard = quiet
             attachment.link = left
             remote = None
 
-            def child(role, account, args, keep):
+            def child(launcher, role, account, args, keep):
                 nonlocal remote
                 if role == "guard":
-                    os.write(keep[-1], b"1")
+                    os.write(args[4], b"1")
                     return guard
                 remote = stack.enter_context(socket.socket(fileno=os.dup(keep[0])))
-                for request in (b"info", b"control", b"device"):
-                    send(remote, request)
-                attach = broker.ATTACH.pack(b"A", 0, 3, 4, broker.WIN_DEVICE, broker.WIN_CONFIG)
+                for request in (b"info", b"control", b"control-ready", b"device"):
+                    if control or request != b"control-ready":
+                        send(remote, request)
+                attach = supervisor.ATTACH.pack(b"A", 0, 3, 4, YUBIKEY.device_sha256, YUBIKEY.config_sha256)
                 send(remote, record if early else attach)
                 return worker
 
@@ -61,7 +63,7 @@ class WorkerCloseTest(unittest.TestCase):
                 self.assertEqual(ack, packet)
                 if received is not None:
                     os.close(received)
-                if (before_grant and packet[:1] == b"V") or (not before_grant and packet == b"keyboard-grabbed"):
+                if (before_grant and packet[:1] == b"V") or (not before_grant and packet == b"nodes-authorized"):
                     if record is not None:
                         send(remote, record, quiet if ancillary else None)
                     if revoked == "policy":
@@ -79,6 +81,7 @@ class WorkerCloseTest(unittest.TestCase):
                         worker.wait(timeout=2)
 
             attachment.attach.return_value = right
+            attachment.authorize.side_effect = lambda uid, arm: arm(None)
             runtime = Mock()
             runtime.lstat.return_value = SimpleNamespace(st_mode=0o40700, st_uid=0)
             runtime.__fspath__ = lambda self: os.fspath(temp)
@@ -88,6 +91,13 @@ class WorkerCloseTest(unittest.TestCase):
                 return {"/run/yubirdp-pilot": runtime, "/sys/fs/selinux/enforce": marker}.get(value, Path(value))
             def peer():
                 return left.dup(), None, os.dup(quiet), None
+            def current(sid):
+                if revoked == "disconnect-recheck":
+                    right.shutdown(socket.SHUT_WR)
+                if revoked == "lock-recheck":
+                    os.write(lock_event, b"L")
+                return row
+
             def confirm_locker(session, pid):
                 if revoked == "second-locker" and attachment.attach.called:
                     raise broker.Refused("ambiguous-or-absent-xfce-locker")
@@ -95,12 +105,17 @@ class WorkerCloseTest(unittest.TestCase):
             patches = dict(credentials=lambda n: SimpleNamespace(pw_uid=501 if n.endswith("worker") else 502),
                            Path=path, child=child, stop_child=Mock(), emit=Mock(), command=Mock(), send=transmit,
                            login_directory_watch=lambda:os.dup(quiet), account_watch=lambda:os.dup(policy),
-                           session_watch=lambda s:os.dup(quiet), configured_session=lambda:row, choose_session=lambda s:row,
+                           session_watch=lambda s:os.dup(quiet), configured_session=lambda:row, selected_uid=lambda:row.uid, choose_session=current,
                            unlocked_watch=lambda s:nullcontext((lock_watch, lock_peer, 1234)),
                            unique_locker=confirm_locker, bind_origin=Mock(),
                            begin_guard=lambda s:(left.dup(), 3, os.dup(quiet), 4), open_endpoint=lambda *a:peer(),
                            Attachment=Mock(return_value=attachment))
-            stack.enter_context(patch.multiple(broker, **patches))
+            for name in ("session_watch", "unique_locker", "unlocked_watch"):
+                stack.enter_context(patch.object(broker.Xfce, name, staticmethod(patches.pop(name))))
+            common = ("Path", "child", "stop_child", "emit", "command", "send",
+                      "login_directory_watch", "bind_origin", "begin_guard", "open_endpoint")
+            stack.enter_context(patch.multiple(supervisor, **{k: patches.pop(k) for k in common}))
+            stack.enter_context(patch.multiple(broker, Path=path, emit=supervisor.emit, **patches))
             stack.enter_context(patch.object(os, "getuid", return_value=0))
             stack.enter_context(patch.object(os, "geteuid", return_value=0))
             code = broker.main(["--product", "0407"])
@@ -123,8 +138,29 @@ class WorkerCloseTest(unittest.TestCase):
                 os.write(wr, b"x")
                 return record
 
-            with patch.object(broker, "receive", side_effect=read_then_revoke):
-                self.assertFalse(broker.await_release(left, [rd], seconds=0.1))
+            with patch.object(supervisor, "receive", side_effect=read_then_revoke):
+                self.assertFalse(supervisor.await_release(left, [rd], seconds=0.1))
+
+    def test_revocation_during_session_recheck(self):
+        for reason, event in (("disconnect-recheck", "rdp-status-ended"),
+                              ("lock-recheck", "session-state-changed")):
+            with self.subTest(reason=reason):
+                self.exercise(None, revoked=reason)
+                self.assertEqual(self.code, 1)
+                self.assertEqual(self.events.count((event, {})), 1)
+                self.assertIn(("generation-ended", {"reason": "watch-revoked"}), self.events)
+                self.attachment.attach.assert_not_called()
+
+    def test_validated_descriptor_evidence(self):
+        self.exercise(b"close-ack")
+        self.assertIn(("vhci-attach-requested", dict(control_dvc=3, device_dvc=4,
+                      config_sha256=YUBIKEY.config_sha256.hex(), device_sha256=YUBIKEY.device_sha256.hex())),
+                      self.events)
+
+    def test_no_device_without_control_handshake(self):
+        self.exercise(b"close-ack", control=False)
+        self.assertIn(("generation-ended", {"reason": "unexpected-channel-order"}), self.events)
+        self.attachment.attach.assert_not_called()
 
     def test_confirmed_terminal_record(self):
         self.exercise(b"close-ack")
@@ -170,7 +206,7 @@ class WorkerCloseTest(unittest.TestCase):
                 self.attachment.close.assert_called_once()
 
     def test_only_exact_fdless_records_after_attach(self):
-        duplicate = broker.ATTACH.pack(b"A", 0, 3, 4, broker.WIN_DEVICE, broker.WIN_CONFIG)
+        duplicate = supervisor.ATTACH.pack(b"A", 0, 3, 4, YUBIKEY.device_sha256, YUBIKEY.config_sha256)
         for record, extra, reason in ((b"close-ack!", False, "unexpected-attached-worker-record"),
                                       (duplicate, False, "unexpected-attached-worker-record"),
                                       (b"close-ack", True, "ipc-descriptor-count"),

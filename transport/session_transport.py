@@ -6,10 +6,9 @@ import io
 import os
 import socket
 import struct
-import time
 
-from .descriptor_probe import CurrentSession, logind_scope
-from .rdpeusb import CALLBACK, PROXY, ProbeError, configuration, device_offer, require, words
+from .scope import logind_scope
+from .rdpeusb import CALLBACK, PROXY, ProbeError, configuration, device_offer, require, validate_vid_pid, words
 
 
 MAX_TRANSFER = 1 << 20
@@ -222,11 +221,14 @@ class DeviceLink:
         require(not result.status and not result.hresult and len(result.data) == length, "descriptor-result")
         return result.data
 
-    async def discover(self, factory, product):
+    async def discover(self, factory, vid_pid, *, on_control_ready=None):
+        validate_vid_pid(vid_pid)
         info = await self.endpoint("info", factory)
         self.watchers.append(asyncio.create_task(self.watch(info, "session-changed")))
         self.control = await self.endpoint("control", factory)
         await self.control.negotiate()
+        if on_control_ready is not None:
+            on_control_ready()
         add = await self.control.read()
         require(len(add) == 12 and add[:4] == words(PROXY | 1) and add[8:] == words(0x100),
                 "device-channel-request")
@@ -242,7 +244,8 @@ class DeviceLink:
             require(len(values) == count, "short-device-offer")
             return values
         observed = {}
-        self.usb_id = device_offer(exact, product, observed)
+        self.usb_id = device_offer(exact, vid_pid, observed)
+        self.offer_fields = observed
         self.high_speed = observed["high_speed"]
         require(not frame.read(1), "trailing-device-offer")
         self.callback = CALLBACK if CALLBACK != self.usb_id else CALLBACK + 1
@@ -251,10 +254,11 @@ class DeviceLink:
         self.device_descriptor = await self.descriptor(1, 0, 18)
         data = self.device_descriptor
         self.vid_pid = struct.unpack_from("<HH", data, 8)
-        require(data[:2] == b"\x12\x01" and self.vid_pid == (0x1050, product), "device-identity")
+        require(data[:2] == b"\x12\x01" and self.vid_pid == vid_pid, "device-identity")
         require(0 < data[17] <= 8, "configuration-count-bound")
         values = set()
         configs = []
+        self.configuration_info = []
         for i in range(data[17]):
             head = await self.descriptor(2, i, 9)
             require(head[:2] == b"\x09\x02", "configuration-header")
@@ -262,9 +266,10 @@ class DeviceLink:
             require(size >= 9, "configuration-length")
             full = await self.descriptor(2, i, size)
             require(full[:9] == head, "configuration-changed")
-            value = configuration(full)["value"]
-            require(value not in values, "duplicate-configuration")
-            values.add(value)
+            details = configuration(full)
+            require(details["value"] not in values, "duplicate-configuration")
+            values.add(details["value"])
+            self.configuration_info.append(details)
             configs.append(full)
         self.configs = tuple(configs)
 
@@ -297,25 +302,15 @@ class DeviceLink:
 
 
 @asynccontextmanager
-async def open_device(product_id, timeout=30, connect_factory=None):
-    """Owns all three FDs until exit. A broker factory returns already authenticated BoundEndpoints."""
-    require(type(product_id) is int and 0 <= product_id <= 65535 and 0 < timeout <= 600, "arguments")
-    if connect_factory is None:
-        current = CurrentSession(None, time.monotonic() + timeout)
-        async def connect_factory(kind):
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                sock.setblocking(False)
-                await asyncio.get_running_loop().sock_connect(sock, str(current.endpoint))
-                pid = current.verify_peer(sock)
-                return BoundEndpoint(sock, os.getuid(), pid, current.scope)
-            except BaseException:
-                sock.close()
-                raise
+async def open_device(vid_pid, timeout=30, *, connect_factory, on_control_ready=None):
+    """Own all three FDs until exit. The caller must supply verified BoundEndpoints."""
+    validate_vid_pid(vid_pid)
+    require(0 < timeout <= 600, "arguments")
+    require(callable(connect_factory), "authenticated-endpoints-required")
     link = DeviceLink(timeout)
     try:
         async with asyncio.timeout(timeout):
-            await link.discover(connect_factory, product_id)
+            await link.discover(connect_factory, vid_pid, on_control_ready=on_control_ready)
         require(not link.closing, "setup-interrupted")
         yield link
     finally:

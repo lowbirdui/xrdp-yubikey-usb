@@ -13,7 +13,7 @@ class DisconnectTest(unittest.TestCase):
         channel = Mock()
         channel.read.side_effect = (struct.pack("=I", 1), struct.pack("=I", event))
         session = Mock()
-        session.open.return_value = channel
+        session.open_info.return_value = channel
         node = Mock()
         node.__truediv__ = Mock(return_value=Mock(read_text=Mock(return_value="3")))
         node.exists.return_value = False

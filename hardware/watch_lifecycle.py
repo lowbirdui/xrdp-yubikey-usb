@@ -181,7 +181,7 @@ def run(options, emit, report):
     with ExitStack() as stack:
         # Long human-operated lock/unlock windows do not enlarge the channel handshake timeout.
         session = CurrentSession(stack, min(deadline, time.monotonic() + 300))
-        info = session.open(private=True)
+        info = session.open_info()
         probe.require(info.read(4) == struct.pack("=I", 1) and not locked(session.scope, uid), "connected-unlocked-owner-required")
         node = probe.locate()
         pin = os.open(node, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
