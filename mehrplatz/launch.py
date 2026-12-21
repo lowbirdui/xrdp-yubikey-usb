@@ -27,7 +27,7 @@ def main(args):
         signal.signal(signal.SIGTERM, stop)
         return broker.run(int(args[1]))
     if len(args) == 7 and args[0] == "worker":
-        asyncio.run(worker.run_worker(args[1:]))
+        asyncio.run(worker.run_worker(args[1:], emit))
         return 0
     if len(args) == 10 and args[0] == "guard":
         guard.run_guard(args[1:])
@@ -36,13 +36,14 @@ def main(args):
 
 
 if __name__ == "__main__":
+    role = sys.argv[1] if sys.argv[1:2] and sys.argv[1] in ("broker", "worker", "guard", "check") else "unknown"
     try:
         sys.exit(main(sys.argv[1:]))
     except Refused as e:
-        emit("generation-ended", reason=str(e))
+        emit("generation-ended", role=role, reason=str(e))
     except KeyboardInterrupt:
         emit("operator-stop")
         sys.exit(0)
     except Exception as e:
-        emit("generation-ended", reason="operation-failed", error=type(e).__name__)
+        emit("generation-ended", role=role, reason="operation-failed", error=type(e).__name__)
     sys.exit(1)

@@ -187,7 +187,11 @@ class Device:
         return result
 
     def verify_generation(self):
-        must(self._port() == (6, self.devid, self.device.name),
+        port = self._port()
+        # A concurrent local revocation can already have reset our port.
+        # Only port_released() can establish that teardown is complete.
+        must(port != EMPTY, "vhci-port-empty")
+        must(port == (6, self.devid, self.device.name),
              "vhci-generation-replaced")
 
     def verify_nodes(self):

@@ -1,12 +1,7 @@
-"""Exercise the installed chansrv across 141 seconds of idle with a local DVC peer."""
+"""Exercise an idle interrupt transfer with the installed chansrv and a local DVC peer."""
 import argparse
 import asyncio
-from contextlib import ExitStack, closing
-import os
-from pathlib import Path
 import struct
-import subprocess
-import tempfile
 import time
 
 from backend import ts_urb, usbip_backend
@@ -20,7 +15,7 @@ def expect(condition, message):
         raise RuntimeError(message)
 
 
-async def traffic(local, rdp, channel_id):
+async def traffic(local, rdp, channel_id, idle_seconds, wlup):
     local.setblocking(False)
     reader, writer = await asyncio.open_unix_connection(sock=local)
     link = DeviceLink(.4)
@@ -45,7 +40,7 @@ async def traffic(local, rdp, channel_id):
         # can differ from the original call. RequestId identifies the URB.
         frame = usb.words(usb.PROXY | link.callback, 37, function, request, 8, 8,
                           status, hresult, count) + data
-        rdp.sendall(native.wire(19, native.words(channel_id, len(frame)) + frame))
+        rdp.sendall(native.client_data(channel_id, frame, wlup=wlup))
 
     async def start(handle, count, data=None):
         request = link.allocate_request_id()
@@ -71,8 +66,8 @@ async def traffic(local, rdp, channel_id):
         for phase in ("immediate", "post-idle"):
             if phase == "post-idle":
                 start_idle = time.monotonic()
-                print("Starting 141 seconds without traffic.", flush=True)
-                await asyncio.sleep(141)
+                print("Starting", idle_seconds, "seconds without traffic.", flush=True)
+                await asyncio.sleep(idle_seconds)
                 print("Observed idle seconds", round(time.monotonic() - start_idle, 3))
             for iteration in range(3):
                 started = time.monotonic()
@@ -109,29 +104,10 @@ async def traffic(local, rdp, channel_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--isolated-container", required=True, action="store_true")
-    parser.parse_args()
-    if not Path("/.dockerenv").is_file() or os.getuid() == 0:
-        raise SystemExit("Use an unprivileged user in a disposable Fedora test container.")
-    display = 237
-    root = Path("/run/xrdp") / str(os.getuid())
-    api = root / f"xrdpapi_{display}"
-    chansrv = root / f"xrdp_chansrv_socket_{display}"
-    x_socket = Path(f"/tmp/.X11-unix/X{display}")
-    if any(p.exists() for p in (api, chansrv, x_socket)):
-        raise SystemExit("Dedicated test endpoints are already in use.")
-    with ExitStack() as stack:
-        tmp = stack.enter_context(tempfile.TemporaryDirectory())
-        env = dict(os.environ, DISPLAY=f":{display}", HOME=tmp, XDG_DATA_HOME=tmp)
-        display_command = ["/usr/bin/Xvfb", env["DISPLAY"], "-nolisten", "tcp"]
-        for command, path in ((display_command, x_socket), (["/usr/bin/xrdp-chansrv"], chansrv)):
-            proc = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            stack.callback(native.end, proc)
-            native.ready(path, proc)
-        native.ready(api, proc)
-        rdp = stack.enter_context(closing(native.connect(chansrv, proc)))
+    parser.add_argument("--idle-seconds", type=int, default=141, choices=(141, 330))
+    with native.isolated_server(parser, 237) as (args, stack, api, proc, rdp):
         endpoint, channel_id = native.open_channel(stack, api, proc, rdp, 42)
-        asyncio.run(traffic(endpoint, rdp, channel_id))
+        asyncio.run(traffic(endpoint, rdp, channel_id, args.idle_seconds, args.wlup))
     print("PASS native framing, pending IRQ, out-of-order callback, cancel and late completion")
 
 

@@ -8,7 +8,7 @@
 
 Name:           yubirdp-plasma
 Version:        0.2.0
-Release:        5%{?dist}
+Release:        7%{?dist}
 Summary:        Sitzungsgebundene USB-Weiterleitung für drei Plasma-Arbeitsplätze
 License:        Apache-2.0
 Source0:        %{name}-%{version}.tar.gz
@@ -110,6 +110,12 @@ PY
 %{_libexecdir}/%{name}/
 
 %changelog
+* Mon Dec 21 2026 USB Plasma <usb-plasma@localhost.invalid> - 0.2.0-7
+- Only report channel release to the broker after an attach request
+
+* Mon Dec 21 2026 USB Plasma <usb-plasma@localhost.invalid> - 0.2.0-6
+- Preserve teardown diagnostics and verify denial while the Wayland session is locked
+
 * Mon Dec 21 2026 USB Plasma <usb-plasma@localhost.invalid> - 0.2.0-5
 - Apache-2.0 für RPM und Filter ausweisen, ELF-Kennung prüfen und NOTICE mitliefern.
 

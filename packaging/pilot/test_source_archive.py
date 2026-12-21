@@ -77,6 +77,15 @@ class ArchiveTest(unittest.TestCase):
                     self.assertNotIn(b"\r\n", body, name)
                     self.assertEqual(body, expected, name)
 
+    def test_one_shared_runtime_without_channel_test_peers(self):
+        packages = [archive.sources(profile) for profile in (archive.XFCE, archive.PLASMA)]
+        for path in ("pilot/supervisor.py", "pilot/worker.py", "pilot/vhci.py",
+                     "transport/session_transport.py", "backend/usbip_backend.py"):
+            self.assertEqual(packages[0][path], packages[1][path], path)
+        for files in packages:
+            self.assertNotIn("transport/check_chansrv.py", files)
+            self.assertNotIn("transport/check_idle.py", files)
+
     def test_local_edit_reaches_both_profiles(self):
         read_bytes = Path.read_bytes
         edited = ("transport/session_transport.py", "backend/usbip_backend.py")

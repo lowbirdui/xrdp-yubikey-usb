@@ -103,8 +103,62 @@ class WorkerProfileTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unapproved_device_stops_before_ipc(self):
         with patch.object(worker, "restrict") as restrict, self.assertRaises(Refused):
-            await worker.run_worker(["1", "2", "3", "4", "session-1.scope", SENSOR.name])
+            await worker.run_worker(["1", "2", "3", "4", "session-1.scope", SENSOR.name], Mock())
         restrict.assert_not_called()
+
+    def test_only_fixed_transport_diagnostics(self):
+        for reason in ("session-changed", "device-channel-ended", "unselected-device",
+                       "control-change-or-extra-device", "close-ack-unavailable", "transfer-interrupted"):
+            self.assertEqual(worker.transport_reason(reason), reason)
+        for reason in ("", "USB data", "unselected-device\npath", "/tmp/input"):
+            self.assertEqual(worker.transport_reason(reason), "transport-error")
+
+    async def check_discovery_refused(self, open_link, error, reason):
+        from transport import session_transport
+
+        libc = Mock()
+        libc.prctl.return_value = 0
+        emit = Mock()
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with left, right, patch.object(worker, "restrict"), patch.object(worker.ctypes, "CDLL", return_value=libc), \
+                patch.object(session_transport, "open_device", open_link):
+            args = [str(os.getppid()), str(right.detach()), "1001", "5", "session-2.scope", YUBIKEY.name]
+            with self.assertRaises(error):
+                await asyncio.wait_for(worker.run_worker(args, emit), 3)
+            self.assertEqual(receive(left), (b"control-ready", None))
+            # A rejected offer must not send ATTACH or a terminal record.
+            self.assertEqual(left.recv(32), b"")
+            emit.assert_called_once_with("device-discovery-ended", reason=reason)
+
+    async def test_discovery_timeout_without_attach(self):
+        @asynccontextmanager
+        async def timeout(*args, **kwargs):
+            kwargs["on_control_ready"]()
+            raise TimeoutError("private test detail")
+            yield
+
+        await self.check_discovery_refused(timeout, TimeoutError, "discovery-timeout")
+
+    async def test_rejected_offer_never_sends_a_release_record(self):
+        device = DEVICE[:8] + bytes.fromhex("50 10 07 04") + DEVICE[12:]
+        for acknowledged in (True, False):
+            for config, reason in ((CONFIG, "descriptor-layout-mismatch"),
+                                   (bytes(YUBIKEY.config_length), "descriptor-hash-mismatch")):
+                with self.subTest(acknowledged=acknowledged, reason=reason):
+                    closed = Mock()
+
+                    @asynccontextmanager
+                    async def rejected(vid_pid, **kwargs):
+                        kwargs["on_control_ready"]()
+                        try:
+                            yield SimpleNamespace(vid_pid=vid_pid, high_speed=False,
+                                                  device_descriptor=device, configs=(config,),
+                                                  close_acknowledged=acknowledged, reason=None)
+                        finally:
+                            closed()
+
+                    await self.check_discovery_refused(rejected, Refused, reason)
+                    closed.assert_called_once_with()
 
     async def test_same_worker_for_keyboard_and_non_keyboard_profiles(self):
         from backend import usbip_backend
@@ -113,8 +167,9 @@ class WorkerProfileTest(unittest.IsolatedAsyncioTestCase):
                                         keyboard_interface=0, ccid_interface=2, hiddev_count=1)):
             with self.subTest(profile=profile.name):
                 await self.exchange(profile, usbip_backend, session_transport)
+                await self.exchange(profile, usbip_backend, session_transport, "device-channel-ended")
 
-    async def exchange(self, profile, backend, transport):
+    async def exchange(self, profile, backend, transport, reason=None):
         @asynccontextmanager
         async def open_link(vid_pid, *, timeout, connect_factory, on_control_ready):
             self.assertEqual(vid_pid, profile.vid_pid)
@@ -122,7 +177,7 @@ class WorkerProfileTest(unittest.IsolatedAsyncioTestCase):
             on_control_ready()
             yield SimpleNamespace(vid_pid=vid_pid, high_speed=False, device_descriptor=DEVICE,
                                   configs=(CONFIG,), control=SimpleNamespace(wire_id=3),
-                                  device=SimpleNamespace(wire_id=5), close_acknowledged=True)
+                                  device=SimpleNamespace(wire_id=5), close_acknowledged=not reason, reason=reason)
 
         authorized = asyncio.Event()
 
@@ -157,7 +212,8 @@ class WorkerProfileTest(unittest.IsolatedAsyncioTestCase):
                 patch.object(transport, "open_device", open_link), patch.object(backend, "serve_usbip", serve):
             args = [str(os.getppid()), str(right.detach()), "1001", "5", "session-2.scope", profile.name]
             async with asyncio.timeout(3), asyncio.TaskGroup() as group:
-                group.create_task(worker.run_worker(args))
+                emit = Mock()
+                group.create_task(worker.run_worker(args, emit))
                 await worker.readable(left)
                 self.assertEqual(receive(left), (b"control-ready", None))
                 await worker.readable(left)
@@ -167,4 +223,8 @@ class WorkerProfileTest(unittest.IsolatedAsyncioTestCase):
                 await worker.readable(app)
                 self.assertEqual(app.recv(2), b"ok")
                 await worker.readable(left)
-                self.assertEqual(receive(left), (b"close-ack", None))
+                self.assertEqual(receive(left), (b"close-unconfirmed" if reason else b"close-ack", None))
+                if reason:
+                    emit.assert_called_once_with("device-transport-ended", reason=reason)
+                else:
+                    emit.assert_not_called()

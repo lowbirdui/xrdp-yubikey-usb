@@ -8,7 +8,7 @@ import socket
 import struct
 import sys
 
-from .binding import must
+from .binding import Refused, must
 from .profiles import allowed
 from .ipc import receive, send
 
@@ -42,8 +42,19 @@ async def readable(sock):
         loop.remove_reader(fd)
 
 
-async def run_worker(args):
+def transport_reason(reason):
+    # Never include peer data, paths or arbitrary exception text in the journal.
+    if reason in ("session-changed", "control-change-or-extra-device", "device-channel-ended",
+                  "transfer-interrupted", "close-ack-unavailable", "unselected-device",
+                  "unexpected-device-offer", "descriptor-layout-mismatch",
+                  "descriptor-id-mismatch", "descriptor-hash-mismatch"):
+        return reason
+    return "transport-error"
+
+
+async def run_worker(args, emit):
     from backend.usbip_backend import CcidProfile, serve_usbip
+    from transport.rdpeusb import ProbeError
     from transport.session_transport import BoundEndpoint, open_device
 
     parent, channel, uid, pid, scope, profile_name = args
@@ -71,12 +82,15 @@ async def run_worker(args):
         try:
             # Erst nach der ausgehandelten URBDRC-Version an den Broker melden.
             async with open_device(profile.vid_pid, timeout=30, connect_factory=endpoint,
-                                   on_control_ready=lambda: send(ipc, b"control-ready")) as link:
-                must(link.vid_pid == profile.vid_pid and link.high_speed is profile.high_speed,
+                                   on_control_ready=lambda: send(ipc, b"control-ready")) as offer:
+                must(offer.vid_pid == profile.vid_pid and offer.high_speed is profile.high_speed,
                      "unexpected-device-offer")
-                device_hash, conf_hash = profile.verify_descriptors(link.device_descriptor, link.configs)
-                send(ipc, ATTACH.pack(b"A", link.high_speed, link.control.wire_id, link.device.wire_id,
+                device_hash, conf_hash = profile.verify_descriptors(offer.device_descriptor, offer.configs)
+                send(ipc, ATTACH.pack(b"A", offer.high_speed, offer.control.wire_id, offer.device.wire_id,
                                       device_hash, conf_hash))
+                # The context manager closes every offer. Only a sent ATTACH
+                # allows a terminal record on the broker's IPC channel.
+                link = offer
                 await readable(ipc)
                 result, fd = receive(ipc, expect_fd=True)
                 kernel = socket.socket(fileno=fd)
@@ -107,6 +121,13 @@ async def run_worker(args):
                             authorization.cancel()
                 finally:
                     kernel.close()
+        except (ProbeError, TimeoutError, Refused) as exc:
+            if link is None:
+                reason = "discovery-timeout" if isinstance(exc, TimeoutError) else transport_reason(str(exc))
+                emit("device-discovery-ended", reason=reason)
+            raise
         finally:
             if link is not None:
+                if link.reason:
+                    emit("device-transport-ended", reason=transport_reason(link.reason))
                 send(ipc, b"close-ack" if link.close_acknowledged else b"close-unconfirmed")

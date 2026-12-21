@@ -24,8 +24,12 @@ from .worker import ATTACH
 
 
 def emit(event, **facts):
-    print(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "event": event, **facts},
-                     separators=(",", ":")), flush=True)
+    try:
+        print(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "event": event, **facts},
+                         separators=(",", ":")), flush=True)
+    except OSError:
+        # A broken journal stream must not interrupt revocation or cleanup.
+        pass
 
 
 def credentials(name):
@@ -138,6 +142,7 @@ def run(desktop, profile_name):
         orderly = False
         release = False
         worker_ended = False
+        interrupted = None
         deadline = time.monotonic() + 40
         check_at = time.monotonic() + 2
 
@@ -243,19 +248,26 @@ def run(desktop, profile_name):
                          hiddev_root_only=device_profile.hiddev_count)
         except KeyboardInterrupt:
             orderly = True
-        except Exception:
-            # Auch während der Sitzungsprüfung kann ein Widerruf eintreffen.
-            # Nur die noch offenen, tatsächlich signalisierten Wachen melden.
-            signaled = select.select([info, lock_watch, logind], [], [], 0)[0]
-            if info in signaled:
-                emit("rdp-status-ended")
-            if lock_watch in signaled or logind in signaled:
-                emit("session-state-changed")
+        except Exception as exc:
+            # Preserve the first failure even if guard or port cleanup also
+            # fails. Report observed signals, never infer a screen lock.
+            signaled = select.select([info, lock_watch, logind, lock_peer], [], [], 0)[0]
+            interrupted = dict(
+                phase="active" if running else "attaching" if attached is not None else "discovery",
+                reason=str(exc) if isinstance(exc, Refused) else "system-operation-failed",
+                rdp=info in signaled, lock_watch=lock_watch in signaled,
+                logind=logind in signaled, locker_exit=lock_peer in signaled)
             raise
         finally:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             if attached is not None:
                 attached.stop_transfers()
+            if interrupted is not None:
+                emit("broker-interrupted", **interrupted)
+                if interrupted["rdp"]:
+                    emit("rdp-status-ended")
+                if interrupted["lock_watch"] or interrupted["logind"]:
+                    emit("session-state-changed")
             if orderly and attached is not None and not worker_ended:
                 # Maximal sechs Sekunden auf die Kanalbestätigung warten.
                 release = await_release(broker_sock, session_guards)
@@ -265,15 +277,25 @@ def run(desktop, profile_name):
                 shutdown(endpoint)
             try:
                 if attached is not None:
-                    attached.close()
-                    emit("vhci-port-confirmed-free")
+                    had_port = attached.attached
+                    try:
+                        attached.close()
+                    except Exception as exc:
+                        reason = str(exc) if isinstance(exc, Refused) else "system-operation-failed"
+                        emit("vhci-cleanup-failed", reason=reason)
+                        raise
+                    if had_port:
+                        emit("vhci-port-confirmed-free")
             finally:
                 try:
                     stop_child(worker)
                 finally:
                     if guard is not None:
                         # Kein Zwangsende bei ungeklärtem Geräteabbau.
-                        must(guard.wait(timeout=5) == 0, "guard-release-unconfirmed")
+                        try:
+                            must(guard.wait(timeout=5) == 0, "guard-release-unconfirmed")
+                        except subprocess.TimeoutExpired:
+                            raise Refused("guard-release-timeout") from None
         if worker_ended:
             must(release, "worker-close-unconfirmed")
             emit("generation-ended", reason="worker-close-acknowledged")

@@ -15,7 +15,9 @@ from pilot.ipc import receive, send
 
 
 class WorkerCloseTest(unittest.TestCase):
-    def exercise(self, record, *, worker_exit=False, revoked=False, ancillary=False, early=False, before_grant=False, control=True):
+    def exercise(self, record, *, worker_exit=False, revoked=False, ancillary=False, early=False,
+                 before_grant=False, control=True, guard_status=0, cleanup_timeout=False,
+                 busy=False):
         with ExitStack() as stack:
             temp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             # Keep eligibility watches quiet unless their simulated kernel event is requested.
@@ -34,8 +36,13 @@ class WorkerCloseTest(unittest.TestCase):
             row = SimpleNamespace(uid=2100, id="4", scope="session-4.scope")
             worker = stack.enter_context(subprocess.Popen(["/usr/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL))
             guard_process = stack.enter_context(subprocess.Popen(["/usr/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL))
-            guard = Mock(pid=guard_process.pid, wait=Mock(return_value=0))
-            attachment = Mock()
+            guard = Mock(pid=guard_process.pid, wait=Mock(return_value=guard_status))
+            attachment = Mock(attached=False)
+            if busy:
+                attachment.prepare.side_effect = broker.Refused("slot-port-not-free")
+            if cleanup_timeout:
+                attachment.close.side_effect = broker.Refused("vhci-release-unconfirmed")
+                guard.wait.side_effect = subprocess.TimeoutExpired("guard", 5)
             attachment.device.is_dir.return_value = True
             attachment.nodes.return_value = [(None, Path(p)) for p in
                     ("/dev/bus/usb/009/001", "/dev/hidraw1", "/dev/hidraw2", "/dev/input/event1", "/dev/usb/hiddev1")]
@@ -80,7 +87,11 @@ class WorkerCloseTest(unittest.TestCase):
                         worker.stdin.close()
                         worker.wait(timeout=2)
 
-            attachment.attach.return_value = right
+            def attach(high_speed):
+                attachment.attached = True
+                return right
+
+            attachment.attach.side_effect = attach
             attachment.authorize.side_effect = lambda uid, arm: arm(None)
             runtime = Mock()
             runtime.lstat.return_value = SimpleNamespace(st_mode=0o40700, st_uid=0)
@@ -122,6 +133,11 @@ class WorkerCloseTest(unittest.TestCase):
             self.events = [(x.args[0], x.kwargs) for x in broker.emit.call_args_list]
             self.attachment = attachment
             self.code = code
+
+    def test_closed_journal_does_not_interrupt_cleanup(self):
+        with patch("builtins.print", side_effect=BrokenPipeError) as output:
+            supervisor.emit("broker-interrupted", phase="active")
+            output.assert_called_once()
 
     def test_operator_wait_rechecks_guard_after_receiving_real_record(self):
         left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -196,6 +212,33 @@ class WorkerCloseTest(unittest.TestCase):
                 self.assertIn(("generation-ended", {"reason":"session-worker-or-guard-ended"}), self.events)
                 self.assertIn(("remote-channel-release", {"acknowledged":False, "forced":True}), self.events)
                 self.attachment.close.assert_called_once()
+
+    def test_guard_failure_cannot_hide_observed_revocation(self):
+        self.exercise(b"close-ack", revoked="lock", guard_status=1)
+        self.assertEqual(self.code, 1)
+        observed = ("broker-interrupted", dict(phase="active", reason="session-worker-or-guard-ended",
+                                              rdp=False, lock_watch=True, logind=False, locker_exit=False))
+        cleanup = ("generation-ended", {"reason": "guard-release-unconfirmed"})
+        self.assertLess(self.events.index(observed), self.events.index(cleanup))
+        self.assertIn(("remote-channel-release", {"acknowledged": False, "forced": True}), self.events)
+        self.attachment.stop_transfers.assert_called_once()
+
+    def test_refused_attach_does_not_confirm_someone_elses_port_free(self):
+        self.exercise(None, busy=True)
+        self.assertEqual(self.code, 1)
+        self.attachment.attach.assert_not_called()
+        self.attachment.close.assert_called_once()
+        self.assertIn(("generation-ended", {"reason": "slot-port-not-free"}), self.events)
+        self.assertNotIn(("vhci-port-confirmed-free", {}), self.events)
+
+    def test_port_failure_remains_visible_on_guard_timeout(self):
+        self.exercise(b"close-ack", revoked="lock", cleanup_timeout=True)
+        self.assertEqual(self.code, 1)
+        port = ("vhci-cleanup-failed", {"reason": "vhci-release-unconfirmed"})
+        guard = ("generation-ended", {"reason": "guard-release-timeout"})
+        self.assertLess(self.events.index(port), self.events.index(guard))
+        self.assertNotIn(("vhci-port-confirmed-free", {}), self.events)
+        self.assertIn(("remote-channel-release", {"acknowledged": False, "forced": True}), self.events)
 
     def test_locked_before_grant_never_authorizes_nodes(self):
         for revoked in ("lock", "locker-exit", "second-locker"):

@@ -87,6 +87,17 @@ class BindingTest(unittest.TestCase):
                     with self.assertRaises(b.Refused):
                         b.choose_session(10001)
 
+    def test_lock_is_distinct_from_unknown_or_invalid_state(self):
+        for value in ("yes", "maybe", ""):
+            expected = "wayland-session-locked" if value == "yes" else "invalid-wayland-session"
+            with self.subTest(value=value), patch.dict(self.records["1"], LockedHint=value):
+                with self.assertRaisesRegex(b.Refused, "^" + expected + "$"):
+                    b.choose_session(10001, "1")
+                self.assertEqual(b.choose_session(10002).id, "2")
+        with patch.dict(self.records["1"], LockedHint="yes", Type="x11"):
+            with self.assertRaisesRegex(b.Refused, "invalid-wayland-session"):
+                b.choose_session(10001, "1")
+
     def test_ambiguous_or_incomplete_other_record(self):
         for data in ("User=10003", "Id=3\nUser=10003\nUser=10001\nClass=user"):
             self.command.side_effect = [self.query("/usr/bin/loginctl", "show-session", "1", "--all"),
