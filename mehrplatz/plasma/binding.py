@@ -46,10 +46,12 @@ def _owner(entries, uid, owner_id):
     must(owner_id is None or sid == owner_id, "owner-logind-object-changed")
     required = {"Type": "wayland", "Service": "xrdp-sesman", "Remote": "yes",
                 "Active": "yes", "State": "active", "Class": "user",
-                "LockedHint": "no", "Scope": f"session-{sid}.scope"}
+                "Scope": f"session-{sid}.scope"}
     must(all(owner.get(k) == v for k, v in required.items())
          and re.fullmatch(r"[1-9][0-9]{0,9}", owner.get("Leader", ""))
          and int(owner["Leader"]) > 1, "invalid-wayland-session")
+    must(owner.get("LockedHint") != "yes", "wayland-session-locked")
+    must(owner.get("LockedHint") == "no", "invalid-wayland-session")
     return owner
 
 

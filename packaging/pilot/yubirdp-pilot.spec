@@ -4,7 +4,7 @@
 
 Name:           yubirdp-pilot
 Version:        0.1.0
-Release:        6.4.5%{?dist}
+Release:        6.4.7%{?dist}
 Summary:        Explicitly configured single-workstation xrdp USB pilot
 License:        Apache-2.0
 Source0:        %{name}-%{version}.tar.gz
@@ -73,6 +73,12 @@ install -m 0600 /dev/null %{buildroot}%{_sysconfdir}/%{name}/account
 %{_sysusersdir}/%{name}.conf
 
 %changelog
+* Mon Dec 21 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.7
+- Only report channel release to the broker after an attach request
+
+* Mon Dec 21 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.6
+- Record transport and port state before cleanup can obscure the first failure
+
 * Mon Dec 21 2026 USB Pilot <usb-pilot@localhost.invalid> - 0.1.0-6.4.5
 - Apache-2.0 ausweisen und den Herkunftshinweis mitliefern.
 

@@ -1,6 +1,6 @@
 """Exercise the installed framed xrdp-chansrv in a disposable Linux container."""
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import os
 from pathlib import Path
 import socket
@@ -84,22 +84,40 @@ def open_channel(stack, api_path, process, server, wire_id):
     return api, local
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def client_data(channel, data, *, wlup, total=None):
+    # Emulate xrdp_mm only in this test peer. The WLUP tree derives the
+    # incoming fragment length from the outer message. Outgoing frames and
+    # the API used by the USB worker are identical on both builds.
+    prefix = words(channel) if wlup else words(channel, len(data))
+    if total is not None:
+        return wire(17, prefix + words(total) + data)
+    return wire(19, prefix + data)
+
+
+@contextmanager
+def isolated_server(parser, display):
+    """Run both checks against their own Xvfb and verified local chansrv."""
     parser.add_argument("--isolated-container", required=True, action="store_true")
-    parser.parse_args()
-    if not Path("/.dockerenv").is_file() or os.getuid() == 0:
+    parser.add_argument("--wlup", action="store_true",
+                        help="Emulate the WLUP test peer and use its X11- display prefix.")
+    args = parser.parse_args()
+    if os.getuid() == 0 or os.geteuid() != os.getuid() or not any(
+            Path(name).is_file() for name in ("/.dockerenv", "/run/.containerenv")):
         raise SystemExit("Use a non-root identity in a disposable test container.")
-    display = 239
+    if any(key in os.environ for key in ("WAYLAND_DISPLAY", "XRDP_SESSION", "XRDP_CHANNEL_NAME",
+                                         "XRDP_KDE_CHANNEL", "XRDP_SOCKET_PATH")):
+        raise SystemExit("Use a clean test environment outside an existing session.")
+    name = f"X11-{display}" if args.wlup else str(display)
     directory = Path("/run/xrdp") / str(os.getuid())
-    api = directory / f"xrdpapi_{display}"
-    chansrv = directory / f"xrdp_chansrv_socket_{display}"
+    api = directory / f"xrdpapi_{name}"
+    chansrv = directory / f"xrdp_chansrv_socket_{name}"
     x_socket = Path(f"/tmp/.X11-unix/X{display}")
-    if any(p.exists() for p in (api, chansrv, x_socket)):
+    if any(os.path.lexists(p) for p in (api, chansrv, x_socket)):
         raise SystemExit("Dedicated test endpoints are already in use.")
     with ExitStack() as stack:
         tmp = stack.enter_context(tempfile.TemporaryDirectory())
-        env = dict(os.environ, DISPLAY=f":{display}", XDG_DATA_HOME=tmp, HOME=tmp)
+        env = dict(PATH="/usr/bin:/bin", DISPLAY=f":{display}", XDG_DATA_HOME=tmp,
+                   XDG_RUNTIME_DIR=tmp, HOME=tmp)
         x = subprocess.Popen(["/usr/bin/Xvfb", env["DISPLAY"], "-nolisten", "tcp"],
                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         stack.callback(end, x)
@@ -110,11 +128,17 @@ def main():
         ready(chansrv, proc)
         ready(api, proc)
         server = stack.enter_context(closing(connect(chansrv, proc)))
+        yield args, stack, api, proc, server
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    with isolated_server(parser, 239) as (args, stack, api, proc, server):
         endpoint, local = open_channel(stack, api, proc, server, 33)
         # One fragmented DVC and a separate complete message, deliberately coalesced on IPC.
-        server.sendall(wire(17, words(local, 2, 6) + b"ab") +
-                       wire(19, words(local, 4) + b"cdef") +
-                       wire(19, words(local, 3) + b"end"))
+        server.sendall(client_data(local, b"ab", wlup=args.wlup, total=6) +
+                       client_data(local, b"cdef", wlup=args.wlup) +
+                       client_data(local, b"end", wlup=args.wlup))
         if exact(endpoint, 17) != words(6) + b"abcdef" + words(3) + b"end":
             raise RuntimeError("receive-framing")
         # Splits and adjacent frames on the Unix stream remain two distinct DVC messages.
@@ -135,7 +159,7 @@ def main():
             raise RuntimeError("missing-explicit-close-ack")
         endpoint.close()
         partial, cid = open_channel(stack, api, proc, server, 36)
-        server.sendall(wire(17, words(cid, 2, 6) + b"ab"))
+        server.sendall(client_data(cid, b"ab", wlup=args.wlup, total=6))
         if exact(partial, 6) != words(6) + b"ab":
             raise RuntimeError("partial-prefix")
         partial.sendall(words(0))
@@ -148,11 +172,26 @@ def main():
         server.sendall(wire(15, words(cid)))
         if remote.recv(4) != b"":
             raise RuntimeError("unsolicited-close-ack")
+        # A forced local shutdown must request CLOSE on both DVCs even
+        # when neither endpoint has time to send an explicit zero frame.
+        pair = [open_channel(stack, api, proc, server, i) for i in (37, 38)]
+        for sock, _ in pair:
+            sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+        pending = {words(channel) for _, channel in pair}
+        if len(pending) != 2:
+            raise RuntimeError("duplicate-channel")
+        for _ in pair:
+            closed = message(server, 14)
+            if closed not in pending:
+                raise RuntimeError("missing-forced-close")
+            pending.remove(closed)
+            server.sendall(wire(15, closed))
         lost, cid = open_channel(stack, api, proc, server, 35)
         server.close()
         if lost.recv(4) != b"":
             raise RuntimeError("stale-channel-after-disconnect")
-        print("PASS framed DVC creation, wire ID, bidirectional fragmentation, explicit close, peer close, disconnect")
+        print("PASS framed DVC creation, wire ID, bidirectional fragmentation, explicit close, peer close, forced pair close, disconnect")
 
 
 if __name__ == "__main__":

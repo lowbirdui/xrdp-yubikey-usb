@@ -219,7 +219,11 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, "/usr/libexec/yubirdp-plasma")
+from plasma import binding
 
 slots = (1, 2, 3)
 units = {i: f"yubirdp-plasma@{i}.service" for i in slots}
@@ -339,8 +343,15 @@ subprocess.run(["loginctl", "lock-session", sid], check=True)
 wait(lambda: ended(resumed, second, "session-state-changed"), 10, "lock-B")
 wait(lambda: output("loginctl", "show-session", sid, "-p", "LockedHint").strip()
      == "LockedHint=yes", 6, "lock-not-confirmed")
+try:
+    binding.choose_session(11002, sid)
+except binding.Refused as exc:
+    require(str(exc) == "wayland-session-locked", "unexpected-lock-reason")
+else:
+    raise RuntimeError("locked-session-accepted")
+require("broker-interrupted" in events().get(resumed, []), "missing-broker-diagnostic")
 verify_others()
-print("PASS55 Sperre B erkannt, A und C unverändert")
+print("PASS55 Sperre B erkannt, erneute Freigabe verweigert, A und C unverändert")
 PY
 systemctl stop yubirdp-plasma@{1,2,3}.service
 cd /var/tmp/t54

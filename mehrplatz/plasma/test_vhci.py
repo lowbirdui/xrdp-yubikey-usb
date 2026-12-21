@@ -158,6 +158,17 @@ class SlotTests(unittest.TestCase):
             v.Attachment(1, YUBIKEY).prepare()
         self.assertTrue(a.path.is_symlink())
 
+    def test_empty_status_denies_use_without_confirming_release(self):
+        a = v.Attachment(2, YUBIKEY)
+        a.prepare()
+        a.device.mkdir()
+        with self.assertRaisesRegex(Refused, "vhci-port-empty"):
+            a.verify_generation()
+        self.assertFalse(base.port_released(a.port, a.device))
+        a.device.rmdir()
+        self.assertTrue(base.port_released(a.port, a.device))
+        a.close()
+
     def test_port_replaced_during_teardown(self):
         a = v.Attachment(2, YUBIKEY)
         a.prepare()

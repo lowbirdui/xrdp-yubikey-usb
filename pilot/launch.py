@@ -34,7 +34,7 @@ if __name__ == "__main__":
             signal.signal(signal.SIGTERM, stop)
             sys.exit(broker.main(sys.argv[2:]))
         if role == "worker":
-            asyncio.run(worker.run_worker(sys.argv[2:]))
+            asyncio.run(worker.run_worker(sys.argv[2:], broker.emit))
         elif role == "guard":
             guard.run_guard(sys.argv[2:])
         else:
